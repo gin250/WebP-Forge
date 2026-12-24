@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Regression tests for the v1.7 fork features on top of upstream v1.6.2 (run from the repository root):
+"""Regression tests for the v1.7/v1.8 fork features on top of upstream v1.6.2 (run from the repository root):
 
     python -m unittest discover -s tests -v
 
@@ -12,6 +12,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 import uuid
 import zipfile
@@ -272,6 +274,78 @@ class ArchivePipelineTests(unittest.TestCase):
         self.assertEqual(rec["status"], "archive-cancelled")
         self.assertFalse(os.path.exists(out_zip))
 
+    def test_pause_between_images_and_resume_finishes_archive(self):
+        save_photo(os.path.join(self.src_dir, "nested", "pic.png"), "PNG", size=(640, 480), seed=4)
+        with open(os.path.join(self.src_dir, "readme.txt"), "wb") as f:
+            f.write(b"keep me")
+        src_zip = os.path.join(self.tmp, "two_images.zip")
+        self._zip_from_dir(self.src_dir, src_zip)
+        out_zip = os.path.join(self.tmp, "out", "two_images.zip")
+        pause = threading.Event()
+        paused_seen = threading.Event()
+        events = []
+        first_pause = [False]
+
+        def progress(ev):
+            events.append((ev["stage"], ev["done"], ev["total"]))
+            if ev["stage"] == "compress" and ev["done"] == 1 and ev["total"] >= 2 and not first_pause[0]:
+                # 第一张图片压缩完成、emit 之后立即请求暂停：第二张不得在恢复前开始
+                first_pause[0] = True
+                pause.set()
+
+        result = {}
+
+        def run():
+            result["rec"] = ap.process_archive(1, src_zip, out_zip, make_args(), sevenzip=SEVENZIP,
+                                               progress_cb=progress, pause_event=pause, pause_cb=paused_seen.set)
+
+        t = threading.Thread(target=run)
+        t.start()
+        self.assertTrue(paused_seen.wait(10), "pipeline never reached pause checkpoint")
+        time.sleep(0.3)
+        self.assertTrue(t.is_alive(), "archive processing must stay paused")
+        with_pause = list(events)
+        self.assertFalse(any(st == "pack" for st, _d, _t in with_pause), "must not repack while paused")
+        # 暂停前只完成了第一张图；不应开始第二张
+        self.assertTrue(any(st == "compress" and d == 1 for st, d, _t in with_pause))
+        self.assertFalse(any(st == "compress" and d == 2 and tot >= 2 for st, d, tot in with_pause),
+                         "second image must not start while paused")
+        self.assertFalse(os.path.exists(out_zip), "archive output must not be written while paused")
+        pause.clear()
+        t.join(30)
+        self.assertFalse(t.is_alive())
+        rec = result["rec"]
+        self.assertEqual(rec["status"], "archive-ok", rec)
+        self.assertEqual(rec["images_ok"], 2)
+        self.assertTrue(any(st == "pack" for st, _d, _t in events), "processing should resume after pause")
+        with zipfile.ZipFile(out_zip) as zf:
+            self.assertEqual(set(n for n in zf.namelist() if not n.endswith("/")), {"photo.webp", "nested/pic.webp", "readme.txt"})
+
+    def test_cancel_while_paused_is_immediate_and_keeps_no_partial_output(self):
+        save_photo(os.path.join(self.src_dir, "nested", "pic.png"), "PNG", size=(640, 480), seed=4)
+        src_zip = os.path.join(self.tmp, "pause_cancel.zip")
+        self._zip_from_dir(self.src_dir, src_zip)
+        out_zip = os.path.join(self.tmp, "out", "pause_cancel.zip")
+        pause = threading.Event()
+        cancel = threading.Event()
+        pause.set()
+        result = {}
+
+        def run():
+            result["rec"] = ap.process_archive(1, src_zip, out_zip, make_args(), sevenzip=SEVENZIP,
+                                               pause_event=pause, cancel_event=cancel)
+
+        t = threading.Thread(target=run)
+        t.start()
+        time.sleep(0.3)
+        self.assertTrue(t.is_alive())
+        cancel.set()
+        pause.clear()
+        t.join(10)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(result["rec"]["status"], "archive-cancelled")
+        self.assertFalse(os.path.exists(out_zip))
+
     def test_same_path_is_never_overwritten(self):
         src_zip = os.path.join(self.tmp, "album.zip")
         self._zip_from_dir(self.src_dir, src_zip)
@@ -468,6 +542,75 @@ class DragDropFileClassificationTests(unittest.TestCase):
         self.assertEqual(self.gui.App._scan_folder(tmp, True, True), (2, 8, 1, 4, 1, 4))
         self.assertEqual(self.gui.App._scan_folder(tmp, False, True), (1, 4, 1, 4, 0, 0))
         self.assertEqual(self.gui.App._scan_folder(tmp, True, False), (2, 8, 2, 8, 0, 0))
+
+
+class TotalProgressUiTests(unittest.TestCase):
+    """Pure formatting/state tests for the dedicated overall progress bar (no Tk display needed)."""
+
+    @classmethod
+    def setUpClass(cls):
+        import webp_gui
+        cls.gui = webp_gui
+
+    class _Bar:
+        def __init__(self):
+            self.value = None
+
+        def set(self, value):
+            self.value = value
+
+    class _Var:
+        def __init__(self):
+            self.value = ""
+
+        def set(self, value):
+            self.value = value
+
+    def _app(self):
+        app = object.__new__(self.gui.App)
+        app.total_progress = self._Bar()
+        app.total_text_var = self._Var()
+        app.pause_event = threading.Event()
+        app._paused_confirmed = False
+        app._total_done = 0.0
+        app._total_all = 0
+        return app
+
+    def test_prepare_running_paused_and_completed_states(self):
+        app = self._app()
+        gui = self.gui
+        gui.App._update_total(app, 0, 0, "准备中…")
+        self.assertEqual(app.total_progress.value, 0)
+        self.assertEqual(app.total_text_var.value, "准备中…")
+        gui.App._update_total(app, 6, 16)
+        self.assertAlmostEqual(app.total_progress.value, 0.375)
+        self.assertEqual(app.total_text_var.value, "6 / 16 项 · 37%")
+        app.pause_event.set()
+        gui.App._update_total(app, 6, 16)
+        self.assertEqual(app.total_text_var.value, "6 / 16 项 · 37% · 正在暂停…")
+        app._paused_confirmed = True
+        gui.App._update_total(app, 6, 16)
+        self.assertEqual(app.total_text_var.value, "6 / 16 项 · 37% · 已暂停")
+        app.pause_event.clear()
+        app._paused_confirmed = False
+        gui.App._update_total(app, 16, 16)
+        self.assertEqual(app.total_progress.value, 1.0)
+        self.assertEqual(app.total_text_var.value, "16 / 16 项 · 100%")
+
+    def test_fractional_archive_progress_and_resume_base(self):
+        app = self._app()
+        gui = self.gui
+        # 总进度从续传已完成的 4 项开始，而不是从 0 开始
+        gui.App._update_total(app, 4, 20)
+        self.assertAlmostEqual(app.total_progress.value, 0.2)
+        self.assertEqual(app.total_text_var.value, "4 / 20 项 · 20%")
+        # 压缩包内部按小数累加：已完成 4 + 当前包 0.385
+        gui.App._update_total(app, 4.385, 20)
+        self.assertAlmostEqual(app.total_progress.value, 0.21925)
+        self.assertEqual(app.total_text_var.value, "4 / 20 项 · 21%")
+        gui.App._update_total(app, 20, 20)
+        self.assertEqual(app.total_progress.value, 1.0)
+        self.assertEqual(app.total_text_var.value, "20 / 20 项 · 100%")
 
 
 if __name__ == "__main__":

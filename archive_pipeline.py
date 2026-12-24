@@ -306,8 +306,12 @@ def _make_work_root():
     raise ArchiveError("无法创建临时工作目录")
 
 
-def process_archive(idx, src, dst, args, sevenzip=None, cancel_event=None, progress_cb=None, workers=1):
+def process_archive(idx, src, dst, args, sevenzip=None, cancel_event=None, progress_cb=None, workers=1,
+                    pause_event=None, pause_cb=None):
     """处理单个压缩包，返回结果 dict（不向上抛异常）。
+
+    传入 pause_event（threading.Event，set 表示暂停）可在解压后、每张图片之间、重新打包前
+    协作式暂停；正在编码的单张图片会先完成，已写出的临时结果保留，继续后接着处理。
 
     status:
       archive-ok       重新打包成功，且新压缩包比原压缩包小，已写入 dst
@@ -335,12 +339,34 @@ def process_archive(idx, src, dst, args, sevenzip=None, cancel_event=None, progr
     def cancelled():
         return cancel_event is not None and cancel_event.is_set()
 
+    def wait_if_paused():
+        """协作式暂停：暂停期间不启动下一张图片，继续或取消后返回。"""
+        if pause_event is None:
+            if cancelled():
+                raise ArchiveCancelled()
+            return
+        announced = False
+        while pause_event.is_set():
+            if not announced:
+                announced = True
+                if pause_cb:
+                    try:
+                        pause_cb()
+                    except Exception:  # noqa
+                        pass
+            if cancelled():
+                raise ArchiveCancelled()
+            time.sleep(0.05)
+        if cancelled():
+            raise ArchiveCancelled()
+
     work_root = None
     try:
         rec["src_bytes"] = os.path.getsize(src)
         same_path = os.path.normcase(src) == os.path.normcase(dst)
         if ext not in ARCHIVE_EXTS:
             raise ArchiveError("不支持的压缩包格式：" + ext)
+        wait_if_paused()
         emit("extract")
         work_root = _make_work_root()
         extract_dir = os.path.join(work_root, "extract")
@@ -356,6 +382,7 @@ def process_archive(idx, src, dst, args, sevenzip=None, cancel_event=None, progr
         rec["files_total"] = files_n
         if cancelled():
             raise ArchiveCancelled()
+        wait_if_paused()
 
         # ---------- 盘点：保留所有原文件名占位；找出可压缩的图片 ----------
         _dirs, all_files = _walk_tree(extract_dir)
@@ -372,8 +399,7 @@ def process_archive(idx, src, dst, args, sevenzip=None, cancel_event=None, progr
         total_img = len(images)
         ok_n = 0
         for n, (full, rel) in enumerate(images, 1):
-            if cancelled():
-                raise ArchiveCancelled()
+            wait_if_paused()
             emit("compress", n - 1, total_img, os.path.basename(full), ok_n)
             try:
                 st = os.stat(full)
@@ -429,6 +455,7 @@ def process_archive(idx, src, dst, args, sevenzip=None, cancel_event=None, progr
             ok_n += 1
             rec["modes"][one.get("mode", "")] = rec["modes"].get(one.get("mode", ""), 0) + 1
             emit("compress", n, total_img, os.path.basename(full), ok_n)
+            wait_if_paused()
         rec["images_ok"] = ok_n
         rec["images_kept"] = total_img - ok_n
         if ok_n == 0:
@@ -440,6 +467,7 @@ def process_archive(idx, src, dst, args, sevenzip=None, cancel_event=None, progr
             raise ArchiveCancelled()
 
         # ---------- 重新打包到临时文件（与最终输出版本同一磁盘，便于原子替换） ----------
+        wait_if_paused()
         emit("pack", 0, 1, "正在重新打包")
         dst_dir = os.path.dirname(dst) or "."
         os.makedirs(dst_dir, exist_ok=True)

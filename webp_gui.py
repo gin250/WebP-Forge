@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""WebP 批量压缩工具（GUI） v1.7.0
+"""WebP 批量压缩工具（GUI） v1.8.0
 
 功能：添加文件夹（系统原生对话框，可多选）/ 添加文件（可多选）→ 选择输出文件夹 → 开始压缩（无预览）。
 固定压缩规则（与 convert_to_webp.py 默认值一致）：
@@ -24,6 +24,10 @@
           ② 支持从资源管理器拖入文件/文件夹（TkDND 原生 OLE2 拖放）；
           ③ 可选「自动解压压缩包并重新打包」：ZIP/7Z 解压 → 压缩包内图片 → 重新打包。
           上游的会话/进度自动保存、并行续传核对、离线来源保留、未变小原图回退复制全部保留。
+  v1.8.0: 新增独立的「总进度」条（包含续传已完成项与压缩包内阶段进度）、当前阶段进度条；
+          新增独立的「暂停/继续」「取消压缩」按钮。暂停为协作式：不派发新任务，等待在途
+          文件/图片安全收尾后停住，已完成结果全部保留，可随时继续或取消；取消后在下次开始
+          时按既有断点续传机制继续。
 性能策略：并行进程数可在界面调整（1..CPU 逻辑线程，默认 CPU线程-2，上限 16）；
         所有编码子进程以“低于正常”优先级运行（BELOW_NORMAL_PRIORITY_CLASS），
         空闲时可吃满 CPU，有前台程序时自动让路，不会把整机拖死。
@@ -343,6 +347,10 @@ class App(ctk.CTk, _DND_MIXIN):
         self._source_keys = set()
         self.running = False
         self.cancel_event = threading.Event()
+        self.pause_event = threading.Event()   # set 表示用户请求暂停
+        self._paused_confirmed = False
+        self._total_done = 0.0
+        self._total_all = 0
         self._last_ui = 0.0
         self.output_dir = ""
         self._last_dir = os.path.expanduser("~")
@@ -498,7 +506,15 @@ class App(ctk.CTk, _DND_MIXIN):
         self.btn_primary = ctk.CTkButton(rowb, text="开始压缩", width=168, height=46, corner_radius=8, font=f_primary,
                                          fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color="#FFFFFF",
                                          command=self._on_primary)
-        self.btn_primary.grid(row=0, column=0, rowspan=2, padx=(0, 16))
+        self.btn_primary.grid(row=0, column=0, rowspan=2, padx=(0, 12))
+        self.btn_pause = ctk.CTkButton(rowb, text="暂停", width=96, height=38, corner_radius=8, font=f_btn,
+                                       fg_color="#E8F1FB", hover_color="#D7E8F8", text_color="#0B4F8A",
+                                       border_width=1, border_color="#B8D4EE", command=self._on_pause, state="disabled")
+        self.btn_pause.grid(row=0, column=2, rowspan=2, padx=(0, 8))
+        self.btn_cancel = ctk.CTkButton(rowb, text="取消压缩", width=104, height=38, corner_radius=8, font=f_btn,
+                                        fg_color="#FBEAEA", hover_color="#F7D6D6", text_color="#A4262C",
+                                        border_width=1, border_color="#F0B9BC", command=self._on_cancel, state="disabled")
+        self.btn_cancel.grid(row=0, column=3, rowspan=2, padx=(0, 8))
         self.status_var = ctk.StringVar(value="等待添加文件")
         self.detail_var = ctk.StringVar(value="")
         ctk.CTkLabel(rowb, textvariable=self.status_var, font=f_body_b, text_color=TEXT, anchor="w").grid(row=0, column=1, sticky="w")
@@ -506,9 +522,21 @@ class App(ctk.CTk, _DND_MIXIN):
         self.btn_open = ctk.CTkButton(rowb, text="打开输出文件夹", width=128, height=36, corner_radius=8, font=f_btn,
                                       fg_color=SOFT, text_color=TEXT, hover_color="#EAF2FB", border_width=1, border_color=LINE,
                                       command=self._open_output, state="disabled")
-        self.btn_open.grid(row=0, column=2, rowspan=2, sticky="e")
-        self.progress = ctk.CTkProgressBar(card3, height=12, corner_radius=6, fg_color="#E8ECF0", progress_color=ACCENT)
-        self.progress.grid(row=1, column=0, sticky="ew", padx=24, pady=(0, 12))
+        self.btn_open.grid(row=0, column=4, rowspan=2, sticky="e")
+
+        # 两级进度：上方粗条是包含续传已完成部分的「总进度」，下方细条是当前阶段的进度
+        prog = ctk.CTkFrame(card3, fg_color="transparent")
+        prog.grid(row=1, column=0, sticky="ew", padx=24, pady=(0, 12))
+        prog.grid_columnconfigure(1, weight=1)
+        ctk.CTkLabel(prog, text="总进度", font=f_small13, text_color=TEXT, width=64, anchor="w").grid(row=0, column=0, sticky="w", padx=(0, 10))
+        self.total_text_var = ctk.StringVar(value="尚未开始")
+        self.total_progress = ctk.CTkProgressBar(prog, height=16, corner_radius=8, fg_color="#E8ECF0", progress_color=ACCENT)
+        self.total_progress.grid(row=0, column=1, sticky="ew")
+        self.total_progress.set(0)
+        ctk.CTkLabel(prog, textvariable=self.total_text_var, font=f_small, text_color=SUB, width=190, anchor="e").grid(row=0, column=2, sticky="e", padx=(10, 0))
+        ctk.CTkLabel(prog, text="当前阶段", font=f_small, text_color=SUB, width=64, anchor="w").grid(row=1, column=0, sticky="w", padx=(0, 10), pady=(8, 0))
+        self.progress = ctk.CTkProgressBar(prog, height=8, corner_radius=4, fg_color="#E8ECF0", progress_color="#5B9BD5")
+        self.progress.grid(row=1, column=1, sticky="ew", pady=(8, 0))
         self.progress.set(0)
 
         self.log_box = ctk.CTkTextbox(card3, height=120, corner_radius=10, border_width=1, border_color=LINE, fg_color="#FAFBFC",
@@ -776,9 +804,13 @@ class App(ctk.CTk, _DND_MIXIN):
             except Exception:  # noqa
                 pass
         if running:
-            self.btn_primary.configure(text="取消压缩", fg_color=WARN, hover_color="#A3460F")
+            self.btn_primary.configure(text="开始压缩", state="disabled")
+            self.btn_pause.configure(state="normal", text="暂停")
+            self.btn_cancel.configure(state="normal")
         else:
-            self.btn_primary.configure(text="开始压缩", fg_color=ACCENT, hover_color=ACCENT_HOVER)
+            self.btn_primary.configure(text="开始压缩", state="normal", fg_color=ACCENT, hover_color=ACCENT_HOVER)
+            self.btn_pause.configure(state="disabled", text="暂停")
+            self.btn_cancel.configure(state="disabled")
 
     # ------------------------------------------------------------ 添加来源
     def _pick_folder(self):
@@ -1113,7 +1145,8 @@ class App(ctk.CTk, _DND_MIXIN):
             self.detail_var.set("请接回对应磁盘后直接点「开始压缩」续传，或移除不可用条目")
         elif lr and lr.get("all_total"):
             st = lr.get("status", "")
-            st_cn = {"completed": "已完成", "cancelled": "上次已取消", "running": "上次运行中断"}.get(st, st or "已保存")
+            st_cn = {"completed": "已完成", "cancelled": "上次已取消", "running": "上次运行中断", "paused": "上次已暂停"}.get(st, st or "已保存")
+            self._update_total(lr.get("processed", 0), lr.get("all_total", 0), " · 上次已暂停" if st == "paused" else "")
             self.status_var.set(f"已恢复上次任务：{st_cn} {lr.get('processed', 0)} / {lr.get('all_total', 0)}，点「开始压缩」继续")
             self.detail_var.set("进度已保存，再次开始会直接跳过已完成的输出与已判定未变小的文件")
 
@@ -1148,6 +1181,84 @@ class App(ctk.CTk, _DND_MIXIN):
                     "job": job, "last_run": last_run}
             save_state(data)
 
+    # ------------------------------------------------------- 总进度/暂停/取消
+    def _update_total(self, done_count, total_count, suffix=None):
+        """刷新总进度条与右侧文字。done_count 可为小数（压缩包内阶段性进度）。"""
+        try:
+            done_val = max(0.0, float(done_count))
+            total_val = max(0, int(total_count))
+            self._total_done = min(done_val, float(total_val)) if total_val else done_val
+            self._total_all = total_val
+            if total_val <= 0:
+                self.total_progress.set(0)
+                self.total_text_var.set("准备中…" if suffix is None or suffix == "" else suffix)
+                return
+            frac = max(0.0, min(1.0, done_val / float(total_val)))
+            self.total_progress.set(frac)
+            if suffix is None:
+                if self.pause_event.is_set():
+                    suffix = " · 已暂停" if getattr(self, "_paused_confirmed", False) else " · 正在暂停…"
+                else:
+                    suffix = ""
+            shown = int(done_val + 1e-9)
+            pct = int(frac * 100 + 1e-9)
+            self.total_text_var.set(f"{shown} / {total_val} 项 · {pct}%{suffix}")
+        except Exception:  # noqa
+            pass
+
+    def _on_pause(self):
+        if not self.running:
+            return
+        if self.pause_event.is_set():
+            # 继续
+            self._paused_confirmed = False
+            self.pause_event.clear()
+            self.btn_pause.configure(text="暂停")
+            self._update_total(self._total_done, self._total_all)
+            self.status_var.set("正在继续压缩…")
+            self.detail_var.set("从暂停处继续，已完成的结果不会重复处理")
+            self._append_log("继续压缩")
+        else:
+            # 暂停：不再派发新任务，等待正在处理的文件/图片完成
+            self._paused_confirmed = False
+            self.pause_event.set()
+            self.btn_pause.configure(text="继续")
+            self._update_total(self._total_done, self._total_all)
+            self.status_var.set("正在暂停…")
+            self.detail_var.set("不再派发新任务，正在等待当前文件处理完成；已完成的结果都会保留")
+            self._append_log("收到暂停请求：当前正在处理的文件完成后暂停")
+
+    def _on_cancel(self):
+        if not self.running or self.cancel_event.is_set():
+            return
+        self.cancel_event.set()
+        self.pause_event.clear()
+        self._paused_confirmed = False
+        self.btn_pause.configure(state="disabled", text="暂停")
+        self.btn_cancel.configure(state="disabled")
+        self._update_total(self._total_done, self._total_all)
+        self.status_var.set("正在取消…")
+        self.detail_var.set("正在终止编码进程；已完成的结果会保留，下次可断点续传")
+        self._append_log("收到取消指令，正在终止编码进程…")
+        core.terminate_active()
+
+    def _ui_paused(self, done_count, all_total, elapsed):
+        if not self.running or not self.pause_event.is_set():
+            return
+        self._paused_confirmed = True
+        if done_count is not None:
+            self._total_done = max(0.0, float(done_count))
+        if all_total:
+            self._total_all = int(all_total)
+        self._update_total(self._total_done, self._total_all)
+        if self._total_all and abs(self._total_done - round(self._total_done)) > 1e-6:
+            # 压缩包内部按阶段推进（如正在压缩第 n 张图），此时完成项是小数
+            pct = int(100 * self._total_done / self._total_all)
+            self.status_var.set(f"已暂停：总进度 {pct}%（正在处理第 {min(self._total_all, int(self._total_done) + 1)} / {self._total_all} 项），点「继续」恢复")
+        else:
+            self.status_var.set(f"已暂停：已完成 {int(round(self._total_done))} / {self._total_all} 项，点「继续」恢复")
+        self.detail_var.set(f"当前正在处理的文件已安全收尾，所有已完成输出均已保留 · 已用 {fmt_secs(elapsed)} · 可点「继续」或「取消压缩」")
+
     def _ui_checking(self, checked, total):
         if not self.running or not total:
             return
@@ -1155,17 +1266,13 @@ class App(ctk.CTk, _DND_MIXIN):
         self.detail_var.set("已完成的输出与上次判定未变小的文件会直接跳过，不会重新压缩")
         try:
             self.progress.set(min(0.999, checked / total))
+            self._update_total(0, 0, "正在核对续传进度…")
         except Exception:  # noqa
             pass
 
     # --------------------------------------------------------------- 主流程
     def _on_primary(self):
         if self.running:
-            if not self.cancel_event.is_set():
-                self.cancel_event.set()
-                self.status_var.set("正在取消…")
-                self._append_log("收到取消指令，正在终止编码进程…")
-                core.terminate_active()
             return
         if not self.sources:
             messagebox.showinfo("提示", "请先添加要压缩的文件夹或文件。")
@@ -1223,11 +1330,14 @@ class App(ctk.CTk, _DND_MIXIN):
         self._on_workers_change(self.workers_var.get())
         self.output_dir = dest
         self.cancel_event.clear()
+        self.pause_event.clear()
+        self._paused_confirmed = False
         self.running = True
         self._last_ui = 0.0
         self._set_controls_running(True)
         self.btn_open.configure(state="disabled")
         self.progress.set(0)
+        self._update_total(0, 0, "准备中…")
         self.status_var.set("正在扫描待处理文件…")
         self.detail_var.set("")
         self._append_log(f"开始：{len(self.sources)} 项来源 → {dest}（并行 {self.workers} 进程）")
@@ -1250,6 +1360,8 @@ class App(ctk.CTk, _DND_MIXIN):
 
     def _ui_progress(self, snap):
         self.progress.set(snap["frac"])
+        if "overall_done" in snap:
+            self._update_total(snap["overall_done"], snap.get("all_total", 0))
         el = max(0.001, snap["elapsed"])
         line1 = f"正在处理 {snap['done']} / {snap['total']}：{snap['current']}"
         rate = snap["done"] / el
@@ -1265,6 +1377,8 @@ class App(ctk.CTk, _DND_MIXIN):
 
     def _ui_archive_progress(self, snap):
         self.progress.set(snap["frac"])
+        if "overall_done" in snap:
+            self._update_total(snap["overall_done"], snap.get("all_total", 0))
         el = max(0.001, snap["elapsed"])
         stage = snap["stage"]
         if stage == "extract":
@@ -1358,6 +1472,7 @@ class App(ctk.CTk, _DND_MIXIN):
             self.after(0, lambda: self._append_log(
                 f"待处理 {total} 个任务（{todo}），并行 {workers} 进程{pf_text}"))
         self.after(0, lambda: self.progress.set(0))
+        self.after(0, lambda de=done_existing, at=all_total: self._update_total(de, at))
 
         done = ok = skip_larger = err = copied = 0
         copied_bytes = 0
@@ -1374,9 +1489,14 @@ class App(ctk.CTk, _DND_MIXIN):
         arch_modes = {}
 
         def make_last_run(status):
+            # 取消时可能有正在编码的进程被强制终止；这些未完成的文件不能算进总进度
+            if status == "cancelled":
+                finished_units = min(done, copied + ok + skip_larger + arch_ok + arch_same + arch_err)
+            else:
+                finished_units = done
             return {"started_at": t_start, "updated_at": time.time(), "status": status,
                     "all_total": all_total,
-                    "processed": min(all_total, done_existing + done),
+                    "processed": min(all_total, done_existing + finished_units),
                     "ok": ok, "copied": copied, "skip_larger": skip_larger, "err": err,
                     "done_existing": done_existing, "done_comp": done_comp,
                     "done_copy": done_copy, "done_orig": done_orig, "done_archives": done_archives,
@@ -1390,24 +1510,48 @@ class App(ctk.CTk, _DND_MIXIN):
             last_flush[0] = now
             self._save_run_progress(job_data, make_last_run(status))
 
+        def wait_if_paused():
+            """协作式暂停：不再派发新任务，等活动中的任务收尾后停住，直到继续或取消。"""
+            if not self.pause_event.is_set():
+                return self.cancel_event.is_set()
+            self.after(0, self._ui_paused, done_existing + done, all_total, time.time() - t_start)
+            flush_progress("paused", force=True)
+            while self.pause_event.is_set() and not self.cancel_event.is_set():
+                time.sleep(0.05)
+            return self.cancel_event.is_set()
+
         # ---------- 阶段 1：原样复制（非压缩格式） ----------
-        if copies:
+        if copies and not self.cancel_event.is_set():
             copy_workers = min(8, max(2, workers))
             with cf.ThreadPoolExecutor(max_workers=copy_workers) as ex:
                 it_c = iter(copies)
                 pending_c = set()
                 c_cancelled = False
+                copy_exhausted = [False]
 
                 def fill_c():
-                    while len(pending_c) < copy_workers * 4 and not self.cancel_event.is_set():
+                    # 暂停/取消时不派发新复制任务；最多保持当前正在并行复制的数量，暂停时很快收尾
+                    while (len(pending_c) < copy_workers and not self.cancel_event.is_set()
+                           and not self.pause_event.is_set()):
                         try:
                             t = next(it_c)
                         except StopIteration:
+                            copy_exhausted[0] = True
                             return
                         pending_c.add(ex.submit(copy_one, t))
 
                 fill_c()
-                while pending_c:
+                while pending_c or (not copy_exhausted[0] and not self.cancel_event.is_set()):
+                    if not pending_c:
+                        # 所有在途复制已收尾；若仍暂停则在这里等待继续/取消，恢复后继续派发剩余复制
+                        if wait_if_paused():
+                            cancelled = True
+                            break
+                        fill_c()
+                        if not pending_c:
+                            if copy_exhausted[0] or self.cancel_event.is_set():
+                                break
+                        continue
                     done_c, pending_c = cf.wait(pending_c, return_when=cf.FIRST_COMPLETED)
                     if self.cancel_event.is_set() and not c_cancelled:
                         c_cancelled = True
@@ -1431,32 +1575,49 @@ class App(ctk.CTk, _DND_MIXIN):
                             self._last_ui = now
                             snap = {"done": done, "total": total, "ok": ok, "copied": copied, "skip": skip_larger, "err": err,
                                     "current": os.path.basename(rec.get("src", "")), "elapsed": now - t_start,
-                                    "frac": min(1.0, done / max(total, 1)), "src_bytes": ok_src_bytes + copied_bytes + skip_bytes, "phase": "copy"}
+                                    "frac": min(1.0, done / max(total, 1)), "src_bytes": ok_src_bytes + copied_bytes + skip_bytes, "phase": "copy",
+                                    "overall_done": done_existing + done, "all_total": all_total}
                             self.after(0, self._ui_progress, snap)
                         if self.cancel_event.is_set():
                             cancelled = True
                             break
-                    if not self.cancel_event.is_set():
+                    if not self.cancel_event.is_set() and not self.pause_event.is_set():
                         fill_c()
             if self.cancel_event.is_set():
                 cancelled = True
+        if not cancelled and wait_if_paused():
+            cancelled = True
 
         # ---------- 阶段 2：压缩（进程池 / 线程调度子进程） ----------
         pending = set()
         it = iter(tasks)
+        tasks_exhausted = [False]
 
         def submit_more(ex):
-            while len(pending) < workers * 2 and not self.cancel_event.is_set():
+            # 暂停/取消时不再提交；队列只保留与并发数相同的在途任务，暂停等待时间可控
+            while (len(pending) < max(1, workers) and not self.cancel_event.is_set()
+                   and not self.pause_event.is_set()):
                 try:
                     t = next(it)
                 except StopIteration:
+                    tasks_exhausted[0] = True
                     return
                 pending.add(ex.submit(core.convert_one, t))
 
-        if tasks and not self.cancel_event.is_set():
+        if tasks and not self.cancel_event.is_set() and not cancelled:
             with cf.ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
                 submit_more(ex)
-                while pending:
+                while pending or (not tasks_exhausted[0] and not self.cancel_event.is_set() and not cancelled):
+                    if not pending:
+                        # 在途编码已收尾；暂停时在此阻塞，继续后派发剩余任务
+                        if wait_if_paused():
+                            cancelled = True
+                            break
+                        submit_more(ex)
+                        if not pending:
+                            if tasks_exhausted[0] or self.cancel_event.is_set():
+                                break
+                        continue
                     done_set, pending = cf.wait(pending, return_when=cf.FIRST_COMPLETED)
                     if self.cancel_event.is_set() and not cancelled:
                         cancelled = True
@@ -1507,17 +1668,23 @@ class App(ctk.CTk, _DND_MIXIN):
                             self._last_ui = now
                             snap = {"done": done, "total": total, "ok": ok, "copied": copied, "skip": skip_larger, "err": err,
                                     "current": os.path.basename(rec.get("src", "")), "elapsed": now - t_start,
-                                    "frac": min(1.0, done / max(total, 1)), "src_bytes": ok_src_bytes + copied_bytes + skip_bytes, "phase": "compress"}
+                                    "frac": min(1.0, done / max(total, 1)), "src_bytes": ok_src_bytes + copied_bytes + skip_bytes, "phase": "compress",
+                                    "overall_done": done_existing + done, "all_total": all_total}
                             self.after(0, self._ui_progress, snap)
                     if not cancelled:
                         submit_more(ex)
         elif self.cancel_event.is_set():
+            cancelled = True
+        if not cancelled and wait_if_paused():
             cancelled = True
 
         # ---------- 阶段 3：压缩包（解压 → 压缩包内图片 → 重新打包） ----------
         if archive_tasks and not self.cancel_event.is_set() and not cancelled:
             arch_count = len(archive_tasks)
             for pos, (_a_idx, src_f, dst_f) in enumerate(archive_tasks, 1):
+                if wait_if_paused():
+                    cancelled = True
+                    break
                 if self.cancel_event.is_set():
                     cancelled = True
                     break
@@ -1544,11 +1711,14 @@ class App(ctk.CTk, _DND_MIXIN):
                         "stage": stage, "archive_no": _pos, "archive_count": arch_count, "archive_name": _name,
                         "sub_done": ev.get("done", 0), "sub_total": ev.get("total", 0), "current": ev.get("current", ""),
                         "arch_ok": arch_ok, "arch_same": arch_same, "img_ok": arch_imgs_ok,
+                        "overall_done": done_existing + _done + weight, "all_total": all_total,
                     }
                     self.after(0, self._ui_archive_progress, snap)
 
                 rec = archives.process_archive(pos, src_f, dst_f, args, sevenzip=getattr(args, "sevenzip", None),
-                                               cancel_event=self.cancel_event, progress_cb=_arc_progress, workers=workers)
+                                               cancel_event=self.cancel_event, progress_cb=_arc_progress, workers=workers,
+                                               pause_event=self.pause_event,
+                                               pause_cb=lambda: self.after(0, self._ui_paused, None, all_total, time.time() - t_start))
                 st = rec.get("status", "error")
                 arch_src_bytes += rec.get("src_bytes", 0)
                 arch_out_bytes += rec.get("out_bytes", 0)
@@ -1587,12 +1757,14 @@ class App(ctk.CTk, _DND_MIXIN):
                     "archive_no": pos, "archive_count": arch_count, "archive_name": archive_name,
                     "sub_done": 0, "sub_total": 0, "current": "",
                     "arch_ok": arch_ok, "arch_same": arch_same, "img_ok": arch_imgs_ok,
+                    "overall_done": done_existing + done, "all_total": all_total,
                 }
                 self.after(0, self._ui_archive_progress, snap)
 
         elapsed = time.time() - t_start
         flush_progress("cancelled" if cancelled else "completed", force=True)
-        result = {"total": total, "ok": ok, "copied": copied, "copied_bytes": copied_bytes, "skip_larger": skip_larger,
+        processed_new = min(done, copied + ok + skip_larger + arch_ok + arch_same + arch_err) if cancelled else done
+        result = {"total": total, "processed_new": processed_new, "ok": ok, "copied": copied, "copied_bytes": copied_bytes, "skip_larger": skip_larger,
                   "skip_bytes": skip_bytes, "err": err,
                   "errors": errors[:8], "elapsed": elapsed, "out_bytes": out_bytes, "ok_src_bytes": ok_src_bytes,
                   "ok_out_bytes": ok_out_bytes, "modes": modes, "cancelled": cancelled,
@@ -1605,8 +1777,12 @@ class App(ctk.CTk, _DND_MIXIN):
 
     def _finish(self, res):
         self.running = False
+        self.pause_event.clear()
+        self._paused_confirmed = False
         self._set_controls_running(False)
         if res.get("fatal"):
+            self.progress.set(0)
+            self._update_total(0, 0, "未开始")
             self.status_var.set("未开始：" + res["fatal"])
             self.detail_var.set("")
             self._append_log("错误：" + res["fatal"])
@@ -1615,6 +1791,7 @@ class App(ctk.CTk, _DND_MIXIN):
         if res.get("all_done"):
             de = res["done_existing"]
             self.progress.set(1.0)
+            self._update_total(de, de)
             self.status_var.set(f"全部已完成：{de} 个输出已存在（断点续传），无需重新处理")
             self.detail_var.set("进度已保存；如需强制重压，可清空输出文件夹后重试")
             done_detail = (f"压缩 {res['done_comp']} · 原样复制 {res['done_copy']} · "
@@ -1639,6 +1816,8 @@ class App(ctk.CTk, _DND_MIXIN):
         total_in = res["ok_src_bytes"] + res["copied_bytes"] + skip_b + res.get("arch_src_bytes", 0)
         total_out = res["ok_out_bytes"] + res["copied_bytes"] + skip_b + res.get("arch_out_bytes", 0)
         if res["cancelled"]:
+            overall_done = res.get("done_existing", 0) + res.get("processed_new", ok + copied + skip_larger + arch_done)
+            self._update_total(overall_done, res.get("all_total", overall_done))
             extra = f" · 未变小存原图 {skip_larger}" if skip_larger else ""
             arch_extra = f" · 压缩包 {arch_done}" if arch_done else ""
             self.status_var.set(f"已取消：已完成 {ok + copied + skip_larger + arch_done} / {total}（压缩 {ok} · 复制 {copied}{extra}{arch_extra}）")
@@ -1648,6 +1827,7 @@ class App(ctk.CTk, _DND_MIXIN):
         else:
             pct = (1 - total_out / total_in) * 100 if total_in else 0.0
             self.progress.set(1.0)
+            self._update_total(res.get("all_total", total), res.get("all_total", total))
             msg = f"完成：压缩成功 {ok} 张"
             if arch_ok:
                 msg += f" · 压缩包重打包 {arch_ok} 个"
@@ -1690,6 +1870,7 @@ class App(ctk.CTk, _DND_MIXIN):
             if not messagebox.askyesno("正在压缩", "压缩仍在进行，确定退出吗？\n未完成的文件不会写入输出文件夹；已完成文件会保留，下次自动续传。"):
                 return
             self.cancel_event.set()
+            self.pause_event.clear()
             core.terminate_active()
         if self._drop_hook is not None:
             try:

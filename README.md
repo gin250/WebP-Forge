@@ -29,6 +29,7 @@ Add folders or files (or simply drag them into the window), pick an output folde
 - **Safe by default** — originals are never modified or deleted; if an image wouldn't get smaller as WebP, the original is copied to the output as-is (so the output folder is a complete replacement for the source); a name collision (e.g. `a.jpg` + existing `a.webp`) is resolved by naming the converted file `a (2).webp`.
 - **Safe archive handling** — archives are only unpacked into a private temp work folder which is cleaned up afterwards. Absolute / `..` paths, drive letters and symlink entries inside ZIPs are rejected (zip-slip protection), CRC errors and encrypted / corrupt archives are reported, and the original archive is copied unchanged as a fallback. Archives nested inside archives are treated as ordinary files (not recursively processed). RAR and other formats are not auto-processed — they are copied as-is.
 - **Fast without freezing your PC** — parallel encoder processes (default: CPU threads − 2, adjustable 1–N in the app), all running at *below-normal* priority. Idle cores are fully used; foreground apps still win.
+- **Total progress + Pause/Continue + Cancel (v1.8)** — a dedicated progress area shows a prominent **总进度 / Total progress** bar with `completed / total items · percent · state`, covering items already completed by resume and fractional progress inside a ZIP/7Z job, plus a thinner **当前阶段 / Current stage** bar. While a run is active, Start is locked and separate **暂停 / Pause** and **取消压缩 / Cancel** buttons are enabled. Pause is cooperative: no new files/images are dispatched; work already in flight safely finishes (never corrupts partial output), then the UI shows 已暂停 and all completed outputs are kept. Press **继续 / Continue** to resume from the paused task without redoing completed work. Cancel works both while running and while paused, stops active encoders/archives, keeps completed outputs, and the next Start resumes by the existing checkpoint mechanism. Pausing inside an archive checkpoints before the next image; temporary work is cleaned automatically on cancel/exit.
 - **Cancel + resume, with saved progress** — stop anytime or just close the app: finished outputs are already safely written. Your sources, destination and progress are saved automatically (`%LOCALAPPDATA%\WebPForge\session.json`); reopen the app and just press **Start** to continue. Completed outputs (both `.webp` results and copied originals for images that didn't shrink) are verified in parallel and skipped (~9 s for 80k files on an HDD), stale hidden temp files are cleaned up, and changed sources are reconverted.
 - **Single-file exe, no install, no network** — everything (encoders, 7-Zip and tkdnd included) is bundled in one self-contained executable.
 
@@ -38,7 +39,7 @@ Add folders or files (or simply drag them into the window), pick an output folde
 
 ## Download & use
 
-1. Run **`WebP-Forge-v1.7.0.exe`** (built in `dist/` from this source tree), or build it yourself with the command below. Upstream [fengziX releases](https://github.com/fengziX/WebP-Forge/releases/latest) do not include the v1.7 additions yet.
+1. Run **`WebP-Forge-v1.8.0.exe`** (built in `dist/` from this source tree), or build it yourself with the command below. Upstream [fengziX releases](https://github.com/fengziX/WebP-Forge/releases/latest) do not include the v1.7/v1.8 additions yet.
 2. Double-click it (Windows 10/11, 64-bit). The first launch takes 1–3 seconds to unpack.
    The exe is unsigned, so SmartScreen may show *"Windows protected your PC"* → **More info → Run anyway**.
 3. Add or drag in folders/files/ZIP/7Z → pick your options and output folder → **Start**.
@@ -62,7 +63,7 @@ python convert_to_webp.py --src "D:\pictures" --replace --workers 12
 Useful options: `--jpg-quality 85`, `--png-quality 90`, `--effort 4` (faster), `--keep-icc`,
 `--gif-mode mixed|lossy|avif|skip` (GIF experiments: `mixed` is lossy WebP, `avif` writes animated AVIF and is much smaller but needs a player that supports it).
 
-> The v1.7 options (include subfolders, keep directory structure, archive extract → compress → repack, drag-and-drop) live in the GUI. The CLI keeps its original recursive-mirror behaviour.
+> The v1.7/v1.8 options (include subfolders, keep directory structure, archive extract → compress → repack, drag-and-drop, total progress and pause/continue/cancel) live in the GUI. The CLI keeps its original recursive-mirror behaviour.
 
 ---
 
@@ -131,8 +132,8 @@ LICENSE                 MIT
 
 ## 中文简介
 
-- **v1.7.0** 在官方上游 v1.6.2 基础上加入本仓库的扩展，同时完整保留上游的会话/进度自动保存、并行续传核对、离线来源保留和「没变小则复制原图」：运行 `dist\WebP-Forge-v1.7.0.exe`，或按下文自行构建；上游 Releases 里的旧版尚不包含这些扩展。Windows 10/11 64 位，未签名程序 SmartScreen 选「更多信息 → 仍要运行」。
-- **添加方式**：「添加文件夹」支持系统原生多选（Ctrl/Shift）；「添加文件」支持多选；也可以直接把一个或多个文件、文件夹从资源管理器拖进窗口。拖放使用 tkinterdnd2 的原生 tkdnd（Windows OLE2）后端，v1.7 exe 已内置；从源码运行需 `pip install -r requirements.txt`。启动后日志会显示「拖放已就绪」。
+- **v1.8.0** 在官方上游 v1.6.2 基础上加入本仓库的扩展，同时完整保留上游的会话/进度自动保存、并行续传核对、离线来源保留和「没变小则复制原图」：运行 `dist\WebP-Forge-v1.8.0.exe`，或按下文自行构建；上游 Releases 里的旧版尚不包含这些扩展。Windows 10/11 64 位，未签名程序 SmartScreen 选「更多信息 → 仍要运行」。
+- **添加方式**：「添加文件夹」支持系统原生多选（Ctrl/Shift）；「添加文件」支持多选；也可以直接把一个或多个文件/文件夹从资源管理器拖进窗口。拖放使用 tkinterdnd2 的原生 tkdnd（Windows OLE2）后端，v1.8 exe 已内置；从源码运行需 `pip install -r requirements.txt`。启动后日志会显示「拖放已就绪」。
 - **处理选项（界面第二行）**：
   - ☑ **包括子文件夹**：默认开启；取消后只处理所选文件夹最顶层，不进入任何子文件夹。
   - ☑ **保留目录结构**：默认开启，输出为 `输出目录\所选文件夹名\原始相对路径`；取消后所有结果平铺到输出目录根下，重名自动追加 ` (2)`、` (3)`…（扩展名保持不变），未变小原图的回退副本同样遵循此规则。
@@ -140,6 +141,7 @@ LICENSE                 MIT
 - 固定规则：JPG/JPEG/TIFF → q82；PNG → q85（有损不划算时自动改用 near-lossless 60 取更小者）；GIF → 无损动图 WebP（保留时长与循环）；BMP → q85；其他格式（含已有 `.webp`）原样复制到输出目录；支持的图片若压缩后反而没变小，则把原图原样复制到输出目录（保持原名/扩展名），不丢图。
 - 原文件永不修改；压缩后没变小的原图会被原样复制到输出目录（输出目录可完整替代源目录，压缩完可放心删除待压缩）；同名冲突时原文件保留原名，转换结果自动加 `(2)`。
 - 并行进程数可在界面 1–CPU 线程数之间调整（默认 CPU−2，低优先级运行，不卡前台）。
+- **总进度条 + 暂停/继续 + 取消按钮（v1.8）**：运行区上方新增独立的「总进度」粗进度条，右侧显示类似 `6 / 16 项 · 37% · 已暂停`，包含续传时已经完成的输出以及压缩包内部的阶段进度；下方保留较细的「当前阶段」进度条。运行时「开始压缩」锁定，旁边的「暂停」与「取消压缩」独立可用。点击「暂停」后不再派发新任务，等正在处理的文件/图片安全收尾即停在暂停状态（不会留下半成品），按钮变为「继续」；点「继续」从断点接着处理，已完成项不重做。暂停中也可直接「取消压缩」；取消会终止正在运行的编码器，已完成结果保留，下次点「开始压缩」按断点续传补齐剩余文件。压缩包任务在解压后及每张图片之间都可暂停；取消或退出时临时目录自动清理。
 - 「取消压缩」或关窗口都安全，进度自动保存；下次打开会自动恢复上次的来源列表、输出目录与进度，直接点「开始压缩」即可续传（已完成的 .webp 与未变小原图副本都会跳过）。
 - 想用源码运行：`pip install -r requirements.txt` → `python scripts/fetch_tools.py`（同时下载 `7za.exe`）→ `python webp_gui.py`。
 - 想运行回归测试：在仓库根目录执行 `python -m unittest discover -s tests -v`（会用到 `tools/` 下的真实编码器和 Pillow）。
