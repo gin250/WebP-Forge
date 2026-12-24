@@ -1,0 +1,4 @@
+# Runtime dependencies for running WebP Forge from source (Windows x64)
+pillow>=10
+customtkinter>=5.2
+tkinterdnd2>=0.7

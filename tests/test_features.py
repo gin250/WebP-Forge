@@ -1,0 +1,474 @@
+# -*- coding: utf-8 -*-
+"""Regression tests for the v1.7 fork features on top of upstream v1.6.2 (run from the repository root):
+
+    python -m unittest discover -s tests -v
+
+Uses the real cwebp / gif2webp / 7za binaries from tools/ (fetch them first).
+"""
+import hashlib
+import io
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+import uuid
+import zipfile
+from types import SimpleNamespace
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from PIL import Image  # noqa: E402
+
+import archive_pipeline as ap  # noqa: E402
+import convert_to_webp as core  # noqa: E402
+
+TOOLS = os.path.join(ROOT, "tools")
+CWEBP = os.path.join(TOOLS, "cwebp.exe")
+GIF2WEBP = os.path.join(TOOLS, "gif2webp.exe")
+SEVENZIP = os.path.join(TOOLS, "7za.exe")
+HAVE_TOOLS = os.path.isfile(CWEBP) and os.path.isfile(GIF2WEBP)
+
+
+def make_temp_dir(prefix):
+    """tempfile.mkdtemp by default; WPF_TEST_TMP lets restricted sandboxes pick a writable base."""
+    base = os.environ.get("WPF_TEST_TMP")
+    if base:
+        os.makedirs(base, exist_ok=True)
+        path = os.path.join(base, prefix + uuid.uuid4().hex[:10])
+        os.makedirs(path)
+        return path
+    return tempfile.mkdtemp(prefix=prefix)
+
+
+def make_args(**overrides):
+    vals = dict(
+        cwebp=CWEBP, gif2webp=GIF2WEBP if os.path.isfile(GIF2WEBP) else None, dry_run=False, overwrite=True,
+        keep_icc=False, no_sharp_yuv=False, jpg_quality=82, png_quality=85, effort=6, nl_level=60, nl_ratio=0.30,
+        gif_mode="lossless", gif_quality=82, avif_quality=60, keep_larger=False, replace=False,
+    )
+    vals.update(overrides)
+    return SimpleNamespace(**vals)
+
+
+def make_noise_image(size=(960, 720), seed=1):
+    """Colorful noisy image: compact as WebP, deliberately bulky as JPG/PNG."""
+    w, h = size
+    n = Image.effect_noise((w, h), 72).convert("RGB")
+    # 给三个通道制造不同对比度/偏移，避免退化成灰度易于压缩
+    r, g, b = n.split()
+    r = r.point(lambda x: min(255, max(0, int((x - 128) * 1.25 + 150))))
+    g = g.point(lambda x: min(255, max(0, int((x - 128) * 0.95 + 110))))
+    b = b.rotate(180).point(lambda x: min(255, max(0, int((x - 128) * 1.10 + 90))))
+    return Image.merge("RGB", (r, g, b))
+
+
+def save_photo(path, fmt, size=(960, 720), seed=1):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    im = make_noise_image(size, seed)
+    if fmt == "JPEG":
+        im.save(path, "JPEG", quality=96, subsampling=0)
+    elif fmt == "PNG":
+        im.save(path, "PNG", compress_level=6)
+    else:
+        im.save(path, fmt)
+
+
+def sha256(path):
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+@unittest.skipUnless(HAVE_TOOLS, "tools/cwebp.exe & gif2webp.exe not fetched")
+class ArchivePipelineTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # 测试环境可用 WPF_TEST_TMP 重定向隔离工作目录；生产代码默认使用系统临时目录
+        cls._tmp_patch = mock.patch.object(ap, "_make_work_root", side_effect=lambda: make_temp_dir("WebPForge_archive_"))
+        cls._tmp_patch.start()
+        cls.addClassCleanup(cls._tmp_patch.stop)
+
+    def setUp(self):
+        self.tmp = make_temp_dir("wpf_test_")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.src_dir = os.path.join(self.tmp, "src")
+        os.makedirs(self.src_dir)
+        save_photo(os.path.join(self.src_dir, "photo.jpg"), "JPEG")
+
+    def _zip_from_dir(self, root, out_path, compression=zipfile.ZIP_DEFLATED):
+        with zipfile.ZipFile(out_path, "w", compression=compression) as zf:
+            for dp, dn, fns in os.walk(root):
+                dn.sort()
+                rel_dir = os.path.relpath(dp, root).replace("\\", "/")
+                if rel_dir != "." and not dn and not fns:
+                    zf.writestr(rel_dir + "/", b"")
+                for fn in sorted(fns):
+                    full = os.path.join(dp, fn)
+                    rel = os.path.relpath(full, root).replace("\\", "/")
+                    zf.write(full, rel)
+
+    def test_zip_extract_compress_repack_roundtrip(self):
+        save_photo(os.path.join(self.src_dir, "nested", "pic.png"), "PNG")
+        with open(os.path.join(self.src_dir, "readme.txt"), "wb") as f:
+            f.write(b"WebP Forge test note\r\n" + bytes(range(256)) * 4)
+        os.makedirs(os.path.join(self.src_dir, "empty_dir"))
+        src_zip = os.path.join(self.tmp, "album.zip")
+        self._zip_from_dir(self.src_dir, src_zip)
+        before = sha256(src_zip)
+        out_zip = os.path.join(self.tmp, "out", "album.zip")
+        rec = ap.process_archive(1, src_zip, out_zip, make_args(), sevenzip=SEVENZIP)
+        self.assertEqual(rec["status"], "archive-ok", rec)
+        self.assertEqual(rec["images_total"], 2, rec)
+        self.assertEqual(rec["images_ok"], 2, rec)
+        self.assertTrue(os.path.isfile(out_zip))
+        self.assertLess(os.path.getsize(out_zip), os.path.getsize(src_zip))
+        self.assertEqual(before, sha256(src_zip), "original archive must never be modified")
+        with zipfile.ZipFile(out_zip) as zf:
+            names = set(zf.namelist())
+            self.assertIn("photo.webp", names)
+            self.assertIn("nested/pic.webp", names)
+            self.assertIn("readme.txt", names)
+            self.assertNotIn("photo.jpg", names)
+            self.assertNotIn("nested/pic.png", names)
+            self.assertIn("empty_dir/", names)
+            with open(os.path.join(self.src_dir, "readme.txt"), "rb") as f:
+                self.assertEqual(zf.read("readme.txt"), f.read())
+            for name in ("photo.webp", "nested/pic.webp"):
+                with Image.open(io.BytesIO(zf.read(name))) as im:
+                    self.assertEqual(im.format, "WEBP")
+                    self.assertEqual(im.size, (960, 720))
+        self.assertEqual(rec["modes"], {"lossy-q82": 1, "lossy-q85": 1})
+
+    def test_zip_name_collisions_keep_existing_webp(self):
+        os.remove(os.path.join(self.src_dir, "photo.jpg"))  # 只保留本用例构造的冲突样本
+        save_photo(os.path.join(self.src_dir, "a.jpg"), "JPEG", size=(800, 600), seed=2)
+        save_photo(os.path.join(self.src_dir, "a.png"), "PNG", size=(800, 600), seed=3)
+        # 压缩包里本来就有 a.webp：必须原样保留，不能被转换结果覆盖
+        orig_webp = io.BytesIO()
+        Image.new("RGB", (8, 8), (12, 34, 56)).save(orig_webp, "WEBP", lossless=True)
+        orig_webp_bytes = orig_webp.getvalue()
+        with open(os.path.join(self.src_dir, "a.webp"), "wb") as f:
+            f.write(orig_webp_bytes)
+        src_zip = os.path.join(self.tmp, "collide.zip")
+        self._zip_from_dir(self.src_dir, src_zip)
+        out_zip = os.path.join(self.tmp, "out", "collide.zip")
+        rec = ap.process_archive(1, src_zip, out_zip, make_args(), sevenzip=SEVENZIP)
+        self.assertEqual(rec["status"], "archive-ok", rec)
+        with zipfile.ZipFile(out_zip) as zf:
+            names = set(zf.namelist())
+            self.assertIn("a.webp", names)
+            self.assertIn("a (2).webp", names)
+            self.assertIn("a (3).webp", names)
+            self.assertNotIn("a.jpg", names)
+            self.assertNotIn("a.png", names)
+            self.assertEqual(zf.read("a.webp"), orig_webp_bytes)
+            for n in ("a (2).webp", "a (3).webp"):
+                with Image.open(io.BytesIO(zf.read(n))) as im:
+                    self.assertEqual(im.format, "WEBP")
+        self.assertEqual(rec["images_ok"], 2)
+
+    def test_archive_without_savings_is_copied_unchanged(self):
+        src_zip = os.path.join(self.tmp, "texts.zip")
+        with zipfile.ZipFile(src_zip, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("readme.txt", "no images here" * 100)
+            zf.writestr("docs/info.json", '{"hello": "world"}')
+        out_zip = os.path.join(self.tmp, "out", "texts.zip")
+        rec = ap.process_archive(1, src_zip, out_zip, make_args(), sevenzip=SEVENZIP)
+        self.assertEqual(rec["status"], "archive-unchanged", rec)
+        self.assertEqual(sha256(src_zip), sha256(out_zip))
+        self.assertEqual(rec["images_total"], 0)
+
+    def test_zip_unicode_and_spaces_in_names(self):
+        save_photo(os.path.join(self.src_dir, "相册 2026", "封面 图 (1).jpg"), "JPEG", size=(800, 600), seed=5)
+        os.makedirs(os.path.join(self.src_dir, "资料"), exist_ok=True)
+        with open(os.path.join(self.src_dir, "资料", "说明 文档.txt"), "wb") as f:
+            f.write("中文说明，原样保留。".encode("utf-8"))
+        src_zip = os.path.join(self.tmp, "旅行 相册.zip")
+        self._zip_from_dir(self.src_dir, src_zip)
+        out_zip = os.path.join(self.tmp, "输出 目录", "旅行 相册.zip")
+        rec = ap.process_archive(1, src_zip, out_zip, make_args(), sevenzip=SEVENZIP)
+        self.assertEqual(rec["status"], "archive-ok", rec)
+        with zipfile.ZipFile(out_zip) as zf:
+            names = set(zf.namelist())
+            self.assertIn("相册 2026/封面 图 (1).webp", names)
+            self.assertIn("资料/说明 文档.txt", names)
+            self.assertEqual(zf.read("资料/说明 文档.txt").decode("utf-8"), "中文说明，原样保留。")
+
+    def test_zip_with_existing_webp_only_is_unchanged(self):
+        src_zip = os.path.join(self.tmp, "already.zip")
+        buf = io.BytesIO()
+        Image.new("RGB", (32, 32), (200, 10, 20)).save(buf, "WEBP")
+        with zipfile.ZipFile(src_zip, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("already.webp", buf.getvalue())
+        out_zip = os.path.join(self.tmp, "out", "already.zip")
+        rec = ap.process_archive(1, src_zip, out_zip, make_args(), sevenzip=SEVENZIP)
+        self.assertEqual(rec["status"], "archive-unchanged", rec)
+        self.assertEqual(sha256(src_zip), sha256(out_zip))
+
+    def test_zip_non_shrinking_image_keeps_original_inside_rebuilt_archive(self):
+        # 1x1 深色 BMP 用 WebP 编码不会变小（core 返回 skip-larger），打包时应保留原始 BMP
+        tiny = os.path.join(self.src_dir, "tiny.bmp")
+        Image.new("RGB", (1, 1), (12, 34, 56)).save(tiny, "BMP")
+        with open(os.path.join(self.src_dir, "note.txt"), "wb") as f:
+            f.write(b"note")
+        src_zip = os.path.join(self.tmp, "mixed.zip")
+        self._zip_from_dir(self.src_dir, src_zip)
+        out_zip = os.path.join(self.tmp, "out", "mixed.zip")
+        rec = ap.process_archive(1, src_zip, out_zip, make_args(), sevenzip=SEVENZIP)
+        self.assertEqual(rec["status"], "archive-ok", rec)
+        self.assertEqual(rec["images_total"], 2, rec)
+        self.assertEqual(rec["images_ok"], 1, rec)
+        self.assertEqual(rec["images_kept"], 1, rec)
+        with zipfile.ZipFile(out_zip) as zf:
+            names = set(zf.namelist())
+            self.assertIn("photo.webp", names)
+            self.assertIn("tiny.bmp", names)
+            self.assertNotIn("tiny.webp", names)
+            self.assertNotIn("photo.jpg", names)
+            with open(tiny, "rb") as f:
+                self.assertEqual(zf.read("tiny.bmp"), f.read())
+
+    def test_zip_slip_is_rejected_and_original_preserved(self):
+        bad_zip = os.path.join(self.tmp, "evil.zip")
+        with zipfile.ZipFile(bad_zip, "w") as zf:
+            zf.writestr("../escape/evil.jpg", b"not really an image")
+            zf.writestr("ok.txt", b"fine")
+        out_zip = os.path.join(self.tmp, "out", "evil.zip")
+        rec = ap.process_archive(1, bad_zip, out_zip, make_args(), sevenzip=SEVENZIP)
+        self.assertEqual(rec["status"], "error", rec)
+        self.assertIn("不安全", rec["err"])
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "escape")))
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "out", "escape")))
+        self.assertEqual(sha256(bad_zip), sha256(out_zip), "on failure original archive is copied as-is")
+
+    def test_zip_member_path_validation(self):
+        for bad in ("../a.jpg", "..\\a.jpg", "/etc/passwd", "C:/Windows/a.jpg", "C:\\a.jpg", "dir/../../a.jpg", "a\x00b"):
+            with self.assertRaises(ap.ArchiveError, msg=bad):
+                ap._zip_member_parts(bad)
+        self.assertEqual(ap._zip_member_parts("dir/sub/a.jpg"), ["dir", "sub", "a.jpg"])
+        self.assertEqual(ap._zip_member_parts("./dir//a.jpg"), ["dir", "a.jpg"])
+
+    def test_corrupt_zip_falls_back_to_original(self):
+        bad = os.path.join(self.tmp, "broken.zip")
+        with open(bad, "wb") as f:
+            f.write(b"PK\x03\x04 this is not a real zip")
+        out_zip = os.path.join(self.tmp, "out", "broken.zip")
+        rec = ap.process_archive(1, bad, out_zip, make_args(), sevenzip=SEVENZIP)
+        self.assertEqual(rec["status"], "error")
+        self.assertEqual(sha256(bad), sha256(out_zip))
+
+    def test_cancel_leaves_no_output(self):
+        src_zip = os.path.join(self.tmp, "album.zip")
+        self._zip_from_dir(self.src_dir, src_zip)
+        cancel = __import__("threading").Event()
+        cancel.set()
+        out_zip = os.path.join(self.tmp, "out", "album.zip")
+        rec = ap.process_archive(1, src_zip, out_zip, make_args(), sevenzip=SEVENZIP, cancel_event=cancel)
+        self.assertEqual(rec["status"], "archive-cancelled")
+        self.assertFalse(os.path.exists(out_zip))
+
+    def test_same_path_is_never_overwritten(self):
+        src_zip = os.path.join(self.tmp, "album.zip")
+        self._zip_from_dir(self.src_dir, src_zip)
+        before = sha256(src_zip)
+        rec = ap.process_archive(1, src_zip, src_zip, make_args(), sevenzip=SEVENZIP)
+        self.assertEqual(rec["status"], "archive-unchanged")
+        self.assertEqual(before, sha256(src_zip))
+
+    def test_is_valid_archive(self):
+        good = os.path.join(self.tmp, "album.zip")
+        self._zip_from_dir(self.src_dir, good)
+        self.assertTrue(ap.is_valid_archive(good))
+        self.assertFalse(ap.is_valid_archive(os.path.join(self.tmp, "missing.zip")))
+        junk = os.path.join(self.tmp, "junk.zip")
+        with open(junk, "wb") as f:
+            f.write(b"not a zip")
+        self.assertFalse(ap.is_valid_archive(junk))
+
+    @unittest.skipUnless(os.path.isfile(SEVENZIP), "tools/7za.exe not fetched")
+    def test_7z_roundtrip(self):
+        save_photo(os.path.join(self.src_dir, "nested", "pic.png"), "PNG", size=(640, 480), seed=4)
+        with open(os.path.join(self.src_dir, "readme.txt"), "wb") as f:
+            f.write(b"kept verbatim")
+        src_7z = os.path.join(self.tmp, "album.7z")
+        p = subprocess.run([SEVENZIP, "a", "-t7z", "-mx=1", "-y", "-bso0", "-bsp0", src_7z, "."], cwd=self.src_dir,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=ap.NO_WINDOW)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        before = sha256(src_7z)
+        out_7z = os.path.join(self.tmp, "out", "album.7z")
+        rec = ap.process_archive(1, src_7z, out_7z, make_args(), sevenzip=SEVENZIP)
+        self.assertEqual(rec["status"], "archive-ok", rec)
+        self.assertTrue(os.path.isfile(out_7z))
+        self.assertLess(os.path.getsize(out_7z), os.path.getsize(src_7z))
+        self.assertEqual(before, sha256(src_7z))
+        ex = os.path.join(self.tmp, "verify")
+        os.makedirs(ex)
+        p = subprocess.run([SEVENZIP, "x", "-y", "-p-", "-bso0", "-bsp0", "-o" + ex, out_7z],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=ap.NO_WINDOW)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        got = set()
+        for dp, dn, fns in os.walk(ex):
+            for fn in fns:
+                got.add(os.path.relpath(os.path.join(dp, fn), ex).replace("\\", "/"))
+        self.assertEqual(got, {"photo.webp", "nested/pic.webp", "readme.txt"})
+        with open(os.path.join(ex, "readme.txt"), "rb") as f:
+            self.assertEqual(f.read(), b"kept verbatim")
+        with Image.open(os.path.join(ex, "nested", "pic.webp")) as im:
+            self.assertEqual(im.format, "WEBP")
+            self.assertEqual(im.size, (640, 480))
+
+    def test_7z_without_tool_falls_back(self):
+        fake = os.path.join(self.tmp, "something.7z")
+        with open(fake, "wb") as f:
+            f.write(b"7z\xbc\xaf'\x1c" + b"0" * 64)
+        out = os.path.join(self.tmp, "out", "something.7z")
+        rec = ap.process_archive(1, fake, out, make_args(), sevenzip=None)
+        self.assertEqual(rec["status"], "error")
+        self.assertIn("7za.exe", rec["err"])
+        self.assertEqual(sha256(fake), sha256(out))
+
+
+class TaskPlannerTests(unittest.TestCase):
+    """Pure planning tests (no Tk needed): include-subfolders / keep-tree / archive tasks."""
+
+    @classmethod
+    def setUpClass(cls):
+        import webp_gui
+        cls.gui = webp_gui
+
+    def setUp(self):
+        self.tmp = make_temp_dir("wpf_plan_")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.src = os.path.join(self.tmp, "Photos")
+        for rel, data in {
+            "top.jpg": b"x", "top.txt": b"root-note", "pack.zip": b"zip-root",
+            "sub/top.jpg": b"y", "sub/top.txt": b"sub-note", "sub/mid.jpg": b"z",
+            "sub/inner.7z": b"7z-sub", "sub/deep/deep.jpg": b"d", "sub/deep/note.txt": b"deep-note",
+        }.items():
+            p = os.path.join(self.src, *rel.split("/"))
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "wb") as f:
+                f.write(data)
+        os.makedirs(os.path.join(self.src, "emptydir"))
+        self.dest = os.path.join(self.tmp, "out")
+
+    def _plan(self, recursive=True, preserve=True, archives=False, sources=None):
+        app = object.__new__(self.gui.App)
+        app.sources = sources if sources is not None else [
+            {"path": self.src, "kind": "folder", "n_files": 5, "copy_files": 3, "archive_files": 2, "bytes": 1}]
+        args = SimpleNamespace(include_subfolders=recursive, preserve_structure=preserve, process_archives=archives)
+        return self.gui.App.build_tasks(app, args, self.dest)
+
+    @staticmethod
+    def _rel(paths, base):
+        return sorted(os.path.relpath(p, base).replace("\\", "/") for p in paths)
+
+    def test_recursive_preserve_tree(self):
+        copies, tasks, fallbacks, arcs = self._plan(recursive=True, preserve=True, archives=False)
+        out_base = os.path.join(self.dest, "Photos")
+        self.assertEqual(self._rel([t[1] for t in tasks], self.src), ["sub/deep/deep.jpg", "sub/mid.jpg", "sub/top.jpg", "top.jpg"])
+        self.assertEqual(self._rel([t[2] for t in tasks], out_base), ["sub/deep/deep.webp", "sub/mid.webp", "sub/top.webp", "top.webp"])
+        self.assertEqual(self._rel([c[2] for c in copies], out_base), ["pack.zip", "sub/deep/note.txt", "sub/inner.7z", "sub/top.txt", "top.txt"])
+        self.assertEqual(arcs, [])
+        self.assertEqual(set(fallbacks), {os.path.normcase(t[2]) for t in tasks})
+        self.assertEqual(self._rel(list(fallbacks.values()), out_base), ["sub/deep/deep.jpg", "sub/mid.jpg", "sub/top.jpg", "top.jpg"])
+
+    def test_without_subfolders_only_top_level(self):
+        copies, tasks, fallbacks, arcs = self._plan(recursive=False, preserve=True, archives=False)
+        out_base = os.path.join(self.dest, "Photos")
+        self.assertEqual([t[1] for t in tasks], [os.path.join(self.src, "top.jpg")])
+        self.assertEqual(self._rel([t[2] for t in tasks], out_base), ["top.webp"])
+        self.assertEqual(self._rel([c[2] for c in copies], out_base), ["pack.zip", "top.txt"])
+        self.assertEqual(arcs, [])
+        self.assertEqual(list(fallbacks.values()), [os.path.join(out_base, "top.jpg")])
+
+    def test_flatten_output_without_preserve_tree(self):
+        copies, tasks, fallbacks, arcs = self._plan(recursive=True, preserve=False, archives=False)
+        self.assertTrue(all(os.path.dirname(t[2]) == self.dest for t in tasks))
+        self.assertTrue(all(os.path.dirname(c[2]) == self.dest for c in copies))
+        self.assertEqual(sorted(os.path.basename(t[2]) for t in tasks), ["deep.webp", "mid.webp", "top (2).webp", "top.webp"])
+        self.assertEqual(sorted(os.path.basename(c[2]) for c in copies), ["inner.7z", "note.txt", "pack.zip", "top (2).txt", "top.txt"])
+        self.assertFalse(os.path.exists(os.path.join(self.dest, "Photos")))
+        # 上游 v1.6.2 的“未变小原图回退副本”路径同样跟随平铺与重名规则
+        fb_by_dst = {os.path.basename(k): os.path.basename(v) for k, v in fallbacks.items()}
+        self.assertEqual(fb_by_dst, {"deep.webp": "deep.jpg", "mid.webp": "mid.jpg", "top (2).webp": "top (2).jpg", "top.webp": "top.jpg"})
+        self.assertTrue(all(os.path.dirname(v) == self.dest for v in fallbacks.values()))
+
+    def test_archives_in_folder_auto_mode(self):
+        copies, tasks, fallbacks, arcs = self._plan(recursive=True, preserve=True, archives=True)
+        out_base = os.path.join(self.dest, "Photos")
+        self.assertEqual(sorted(a[1] for a in arcs), [os.path.join(self.src, "pack.zip"), os.path.join(self.src, "sub", "inner.7z")])
+        self.assertEqual(self._rel([a[2] for a in arcs], out_base), ["pack.zip", "sub/inner.7z"])
+        self.assertEqual(self._rel([c[2] for c in copies], out_base), ["sub/deep/note.txt", "sub/top.txt", "top.txt"])
+        self.assertNotIn(os.path.join(self.src, "pack.zip"), [c[1] for c in copies])
+
+    def test_archives_respect_subfolder_and_flatten_options(self):
+        _copies, _tasks, _fallbacks, arcs = self._plan(recursive=False, preserve=True, archives=True)
+        self.assertEqual([a[1] for a in arcs], [os.path.join(self.src, "pack.zip")])
+        self.assertEqual([a[2] for a in arcs], [os.path.join(self.dest, "Photos", "pack.zip")])
+        _copies, _tasks, _fallbacks, arcs = self._plan(recursive=True, preserve=False, archives=True)
+        self.assertTrue(all(os.path.dirname(a[2]) == self.dest for a in arcs))
+        self.assertEqual(sorted(os.path.basename(a[2]) for a in arcs), ["inner.7z", "pack.zip"])
+
+    def test_standalone_archive_task(self):
+        srcs = [{"path": os.path.join(self.src, "pack.zip"), "kind": "archive", "n_files": 0, "copy_files": 0, "archive_files": 1, "bytes": 8}]
+        copies, tasks, fallbacks, arcs = self._plan(recursive=True, preserve=True, archives=True, sources=srcs)
+        self.assertEqual(copies, [])
+        self.assertEqual(tasks, [])
+        self.assertEqual(fallbacks, {})
+        self.assertEqual(arcs, [(1, os.path.join(self.src, "pack.zip"), os.path.join(self.dest, "pack.zip"))])
+
+    def test_options_default_to_old_behaviour_when_absent(self):
+        app = object.__new__(self.gui.App)
+        app.sources = [{"path": self.src, "kind": "folder", "n_files": 5, "copy_files": 3, "bytes": 1}]
+        copies, tasks, fallbacks, arcs = self.gui.App.build_tasks(app, SimpleNamespace(), self.dest)
+        self.assertEqual(len(tasks), 4)
+        self.assertEqual(len(copies), 5)
+        self.assertEqual(len(fallbacks), 4)
+        self.assertEqual(arcs, [])
+
+
+class DragDropFileClassificationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import webp_gui
+        cls.gui = webp_gui
+
+    def _app(self, recursive=True, archives=False):
+        app = object.__new__(self.gui.App)
+        app.include_subfolders_var = SimpleNamespace(get=lambda: recursive)
+        app.archive_mode_var = SimpleNamespace(get=lambda: archives)
+        return app
+
+    def test_classify_zip_as_archive_only_when_enabled(self):
+        tmp = make_temp_dir("wpf_cls_")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        z = os.path.join(tmp, "a.ZIP")
+        open(z, "wb").close()
+        app = self._app(archives=True)
+        cls = self.gui.App._classify_source(app, z)
+        self.assertEqual(cls["kind"], "archive")
+        self.assertEqual(cls["archive_files"], 1)
+        off = self.gui.App._classify_source(self._app(archives=False), z)
+        self.assertEqual(off["kind"], "file")
+        self.assertEqual(off["copy_files"], 1)
+
+    def test_scan_folder_respects_recursive_flag(self):
+        tmp = make_temp_dir("wpf_scan_")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        os.makedirs(os.path.join(tmp, "sub"))
+        for rel in ("a.jpg", "note.txt", "sub/b.png", "sub/pack.7z"):
+            with open(os.path.join(tmp, *rel.split("/")), "wb") as f:
+                f.write(b"1234")
+        self.assertEqual(self.gui.App._scan_folder(tmp, True, True), (2, 8, 1, 4, 1, 4))
+        self.assertEqual(self.gui.App._scan_folder(tmp, False, True), (1, 4, 1, 4, 0, 0))
+        self.assertEqual(self.gui.App._scan_folder(tmp, True, False), (2, 8, 2, 8, 0, 0))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""WebP 批量压缩工具（GUI） v1.6.2
+"""WebP 批量压缩工具（GUI） v1.7.0
 
 功能：添加文件夹（系统原生对话框，可多选）/ 添加文件（可多选）→ 选择输出文件夹 → 开始压缩（无预览）。
 固定压缩规则（与 convert_to_webp.py 默认值一致）：
@@ -19,6 +19,11 @@
           避免外接盘临时离线导致已保存的任务配置被清空。
   v1.6.2: 压缩后没变小的图片不再丢弃——原图原样复制到输出目录（同名同扩展名），
           输出目录成为源目录的完整替代，可放心删除源目录。
+  v1.7.0: 在 v1.6.2 基础上合并本仓库的扩展：
+          ① 「包括子文件夹」「保留目录结构」选项；
+          ② 支持从资源管理器拖入文件/文件夹（TkDND 原生 OLE2 拖放）；
+          ③ 可选「自动解压压缩包并重新打包」：ZIP/7Z 解压 → 压缩包内图片 → 重新打包。
+          上游的会话/进度自动保存、并行续传核对、离线来源保留、未变小原图回退复制全部保留。
 性能策略：并行进程数可在界面调整（1..CPU 逻辑线程，默认 CPU线程-2，上限 16）；
         所有编码子进程以“低于正常”优先级运行（BELOW_NORMAL_PRIORITY_CLASS），
         空闲时可吃满 CPU，有前台程序时自动让路，不会把整机拖死。
@@ -26,6 +31,7 @@
 import concurrent.futures as cf
 import json
 import os
+import queue
 import re
 import stat
 import shutil
@@ -45,11 +51,27 @@ if APP_DIR not in sys.path:
 import ctypes
 
 import convert_to_webp as core  # noqa: E402
+import archive_pipeline as archives  # noqa: E402
 
 try:
     from win_folder_dialog import pick_folders_native
 except Exception:  # noqa
     pick_folders_native = None
+
+try:
+    from win_drag_drop import DropFilesHook
+except Exception:  # noqa
+    DropFilesHook = None
+
+# 首选 TkDND（原生 Windows OLE2 IDropTarget）：CustomTkinter 的界面由大量子窗口组成，
+# 传统 DragAcceptFiles 只挂在 Tk 根窗口时，真实拖到子控件上可能收不到 WM_DROPFILES。
+try:
+    from tkinterdnd2 import TkinterDnD, DND_FILES, COPY as _DND_COPY
+except Exception:  # noqa
+    TkinterDnD = None
+    DND_FILES = None
+    _DND_COPY = "copy"
+_DND_MIXIN = TkinterDnD.DnDWrapper if TkinterDnD is not None else object
 
 # ---------- 主题（Windows 11 Fluent 浅色） ----------
 BG = "#F3F3F3"
@@ -95,6 +117,7 @@ def fmt_secs(s):
 _TEMP_RE = re.compile(
     r"^(?:\..+\.\d+\.\d+\.(?:lossy\.tmp|nl\.tmp|gif\.tmp|bmp\.tmp)\.(?:webp|avif)"
     r"|\..+\.\d+\.\d+\.src\.png"
+    r"|\..+\.\d+\.\d+\.archive\.tmp(?:zip|7z)"
     r"|.+\.part\.\d+\.\d+)$"
 )
 
@@ -299,13 +322,14 @@ def copy_one(task):
     return rec
 
 
-class App(ctk.CTk):
+class App(ctk.CTk, _DND_MIXIN):
     def __init__(self):
         super().__init__()
         ctk.set_appearance_mode("light")
         self.title("WebP 批量压缩工具")
-        self.geometry("1240x960")
-        self.minsize(1080, 860)
+        # 明确放在屏幕左上角附近：高 DPI（如 150% 缩放）下默认居中可能把底部日志区推到屏幕外
+        self.geometry("1240x900+16+16")
+        self.minsize(1080, 820)
         self.configure(fg_color=BG)
         ico = os.path.join(RES_DIR, "app_icon.ico")
         if os.path.isfile(ico):
@@ -335,13 +359,23 @@ class App(ctk.CTk):
         self.workers = init_workers
         self.workers_var = ctk.StringVar(value=str(init_workers))
         self.lock_label_var = ctk.StringVar(value="")
+        self.include_subfolders_var = ctk.BooleanVar(value=True)
+        self.preserve_tree_var = ctk.BooleanVar(value=True)
+        self.archive_mode_var = ctk.BooleanVar(value=False)
+        self._options_hint_var = ctk.StringVar(value="")
+        self._drop_queue = queue.SimpleQueue()
+        self._drop_hook = None
+        self._drag_backend = None
         self._run_sources = []
+        self._run_options = {}
         self._run_dest = ""
         self._run_workers = init_workers
         self._build_ui()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self._restore_session(saved)
         self._ui_ready = True
+        self._refresh_options_hint()
+        self._setup_drag_drop()
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self):
@@ -381,7 +415,7 @@ class App(ctk.CTk):
         hrow = ctk.CTkFrame(card1, fg_color="transparent")
         hrow.grid(row=0, column=0, sticky="ew", padx=24, pady=(16, 10))
         hrow.grid_columnconfigure(1, weight=1)
-        ctk.CTkLabel(hrow, text="① 添加要压缩的文件或文件夹（均可多选）", font=f_body_b, text_color=TEXT).grid(row=0, column=0, sticky="w")
+        ctk.CTkLabel(hrow, text="① 添加文件或文件夹（可多选，支持拖入）", font=f_body_b, text_color=TEXT).grid(row=0, column=0, sticky="w")
         self.lbl_summary = ctk.CTkLabel(hrow, text="", font=f_small13, text_color=SUB, anchor="e")
         self.lbl_summary.grid(row=0, column=1, sticky="e", padx=(12, 16))
         self.btn_add_dir = ctk.CTkButton(hrow, text="添加文件夹", width=122, height=36, corner_radius=8, font=f_btn,
@@ -397,14 +431,14 @@ class App(ctk.CTk):
                                        command=self._clear_sources)
         self.btn_clear.grid(row=0, column=4)
 
-        self.list_frame = ctk.CTkScrollableFrame(card1, width=300, height=360, fg_color="#FAFBFC", corner_radius=10,
+        self.list_frame = ctk.CTkScrollableFrame(card1, width=300, height=230, fg_color="#FAFBFC", corner_radius=10,
                                                  border_width=1, border_color=LINE)
         self.list_frame.grid(row=1, column=0, sticky="nsew", padx=24, pady=(0, 12))
         self.list_frame.grid_columnconfigure(0, weight=1)
-        self._empty_label = ctk.CTkLabel(self.list_frame, text="还没有添加内容。点「添加文件夹」弹出系统原生对话框（Ctrl/Shift 可一次多选多个文件夹）；「添加文件」同样支持多选。",
+        self._empty_label = ctk.CTkLabel(self.list_frame, text="还没有添加内容。点「添加文件夹」或「添加文件」选择；也可以直接把文件/文件夹从资源管理器拖到本窗口。",
                                          font=f_small13, text_color=SUB, wraplength=900)
-        self._empty_label.grid(row=0, column=0, pady=120)
-        ctk.CTkLabel(card1, text="提示：文件夹按原目录结构镜像到输出文件夹；支持的图片压缩为 WebP，其他格式（含已有 .webp）原样复制一份。原文件不会被修改或删除；同一输出目录再次开始会自动跳过已完成文件（断点续传）。",
+        self._empty_label.grid(row=0, column=0, pady=104)
+        ctk.CTkLabel(card1, text="提示：可多选添加，也可直接把文件/文件夹拖入窗口。原文件不会被修改或删除；同一输出目录再次开始会自动跳过已完成文件（断点续传）。",
                      font=f_small, text_color=SUB).grid(row=2, column=0, sticky="w", padx=24, pady=(0, 14))
 
         # ---------- 卡片 2：输出位置 + 并行进程数（单行紧凑） ----------
@@ -432,6 +466,25 @@ class App(ctk.CTk):
         self.opt_workers.grid(row=0, column=5, padx=(4, 10), pady=14)
         ctk.CTkLabel(card2, text=f"1–{MAX_WORKERS}，默认 {DEFAULT_WORKERS}（本机 {CPU_THREADS} 线程，低优先级不卡前台）",
                      font=f_small, text_color=SUB).grid(row=0, column=6, sticky="w", padx=(0, 24), pady=14)
+
+        # 处理选项（第二行）
+        opts = ctk.CTkFrame(card2, fg_color="transparent")
+        opts.grid(row=1, column=0, columnspan=7, sticky="ew", padx=24, pady=(0, 12))
+        opts.grid_columnconfigure(3, weight=1)
+        chk_style = dict(width=22, height=22, corner_radius=6, border_width=2, font=f_small13,
+                         fg_color=ACCENT, hover_color=ACCENT_HOVER, border_color="#9AA4AE",
+                         checkmark_color="#FFFFFF", text_color=TEXT)
+        self.chk_recursive = ctk.CTkCheckBox(opts, text="包括子文件夹", variable=self.include_subfolders_var,
+                                             command=self._on_scan_options_change, **chk_style)
+        self.chk_recursive.grid(row=0, column=0, sticky="w", padx=(0, 28))
+        self.chk_preserve = ctk.CTkCheckBox(opts, text="保留目录结构", variable=self.preserve_tree_var,
+                                            command=self._on_output_options_change, **chk_style)
+        self.chk_preserve.grid(row=0, column=1, sticky="w", padx=(0, 28))
+        self.chk_archives = ctk.CTkCheckBox(opts, text="自动解压压缩包并重新打包（ZIP / 7Z）", variable=self.archive_mode_var,
+                                            command=self._on_scan_options_change, **chk_style)
+        self.chk_archives.grid(row=0, column=2, sticky="w")
+        ctk.CTkLabel(opts, textvariable=self._options_hint_var, font=f_small, text_color=SUB, anchor="w",
+                     justify="left").grid(row=1, column=0, columnspan=3, sticky="w", pady=(8, 0))
         self._on_workers_change(self.workers_var.get())
 
         # ---------- 卡片 3：执行与进度（日志区随窗口拉伸） ----------
@@ -458,7 +511,7 @@ class App(ctk.CTk):
         self.progress.grid(row=1, column=0, sticky="ew", padx=24, pady=(0, 12))
         self.progress.set(0)
 
-        self.log_box = ctk.CTkTextbox(card3, height=150, corner_radius=10, border_width=1, border_color=LINE, fg_color="#FAFBFC",
+        self.log_box = ctk.CTkTextbox(card3, height=120, corner_radius=10, border_width=1, border_color=LINE, fg_color="#FAFBFC",
                                       text_color="#444444", font=f_mono, state="disabled", wrap="none")
         self.log_box.grid(row=2, column=0, sticky="nsew", padx=24, pady=(0, 18))
 
@@ -471,6 +524,181 @@ class App(ctk.CTk):
         self.lock_label_var.set(f"并行 {self.workers} 进程 · 子进程低优先级")
         if getattr(self, "_ui_ready", False):
             self._save_session()
+
+    # ----------------------------------------------------------- 处理选项
+    def _current_options(self):
+        return {
+            "include_subfolders": bool(self.include_subfolders_var.get()),
+            "preserve_tree": bool(self.preserve_tree_var.get()),
+            "archive_mode": bool(self.archive_mode_var.get()),
+        }
+
+    def _refresh_options_hint(self):
+        opt = self._current_options()
+        scan = "文件夹：连同各级子文件夹一起处理" if opt["include_subfolders"] else "文件夹：只处理所选文件夹最顶层"
+        out = "输出：保留原目录结构" if opt["preserve_tree"] else "输出：全部平铺到输出文件夹（重名自动加序号）"
+        arc = ("压缩包：解压 → 压缩图片 → 重新打包（只输出新压缩包，原包不动）" if opt["archive_mode"]
+               else "压缩包：不自动解压，按普通文件原样复制")
+        self._options_hint_var.set(f"{scan}  ·  {out}  ·  {arc}")
+
+    def _on_output_options_change(self):
+        self._refresh_options_hint()
+        if getattr(self, "_ui_ready", False):
+            self._save_session()
+
+    def _on_scan_options_change(self):
+        self._refresh_options_hint()
+        if not self.sources or self.running:
+            return
+        old_count = len(self.sources)
+        rebuilt = []
+        for s in self.sources:
+            ns = self._classify_source(s["path"], keep_empty=True)
+            if ns is not None:
+                rebuilt.append(ns)
+        self.sources = rebuilt
+        self._source_keys = {os.path.normcase(s["path"]) for s in self.sources}
+        dropped = old_count - len(self.sources)
+        self._append_log("已按新选项重新扫描列表" + (f"（{dropped} 项已不存在，已移除）" if dropped else ""))
+        self._refresh_list()
+        if getattr(self, "_ui_ready", False):
+            self._save_session()
+
+    def _classify_source(self, path, keep_empty=False):
+        """根据当前选项把单个路径归类为 folder / archive / file，并统计数量与字节数。"""
+        path = os.path.abspath(path)
+        include = bool(self.include_subfolders_var.get())
+        auto_arc = bool(self.archive_mode_var.get())
+        if os.path.isdir(path):
+            cn, cb, pn, pb, an, ab = self._scan_folder(path, include, auto_arc)
+            if cn == 0 and pn == 0 and an == 0 and not keep_empty:
+                return None
+            return {"path": path, "kind": "folder", "n_files": cn, "copy_files": pn, "archive_files": an, "bytes": cb + pb + ab}
+        try:
+            if not os.path.isfile(path):
+                return None
+            size = os.path.getsize(path)
+        except OSError:
+            return None
+        ext = os.path.splitext(path)[1].lower()
+        if ext in core.SRC_EXTS:
+            return {"path": path, "kind": "file", "n_files": 1, "copy_files": 0, "archive_files": 0, "bytes": size}
+        if auto_arc and ext in archives.ARCHIVE_EXTS:
+            return {"path": path, "kind": "archive", "n_files": 0, "copy_files": 0, "archive_files": 1, "bytes": size}
+        return {"path": path, "kind": "file", "n_files": 0, "copy_files": 1, "archive_files": 0, "bytes": size}
+
+    # ---------------------------------------------------------- 拖放添加
+    def _drag_diag(self, msg):
+        """写入界面日志；设置环境变量 WEBP_FORGE_DRAG_LOG 时另写一份诊断文件（排查拖放问题用）。"""
+        self._append_log(msg)
+        path = os.environ.get("WEBP_FORGE_DRAG_LOG", "").strip()
+        if path:
+            try:
+                with open(path, "a", encoding="utf-8") as f:
+                    f.write(time.strftime("%H:%M:%S ") + msg + "\n")
+            except OSError:
+                pass
+
+    def _setup_drag_drop(self):
+        # 首选：tkinterdnd2 自带的原生 tkdnd（Windows 下使用 OLE2 IDropTarget），
+        # 它能正确处理拖到 Canvas/Label/Entry 等任意子控件上的情况。
+        if TkinterDnD is not None:
+            try:
+                TkinterDnD.require(self)
+                self.drop_target_register(DND_FILES)
+                self.dnd_bind("<<DropEnter>>", lambda _e: _DND_COPY)
+                self.dnd_bind("<<DropPosition>>", lambda _e: _DND_COPY)
+                self.dnd_bind("<<Drop>>", self._on_tkdnd_drop)
+                self._drag_backend = "tkinterdnd2"
+                self.after(120, self._poll_drops)
+                self._drag_diag(f"拖放已就绪：tkinterdnd2 / tkdnd {self.tk.call('package', 'present', 'tkdnd')}（OLE2），可拖到窗口任意位置")
+                return
+            except Exception as e:  # noqa
+                self._drag_diag(f"TkDND 拖放初始化失败，尝试兼容模式：{e}")
+        # 兼容回退：没有安装 tkinterdnd2 时使用纯 ctypes 的 WM_DROPFILES
+        if DropFilesHook is None:
+            self._drag_diag("拖放支持不可用：请安装 tkinterdnd2（pip install tkinterdnd2）")
+            return
+        try:
+            self.update_idletasks()
+            self._drop_hook = DropFilesHook(self.winfo_id(), self._on_native_drop)
+            self._drop_hook.install()
+            self._drag_backend = "wm_dropfiles"
+            self.after(120, self._poll_drops)
+            self._drag_diag("拖放已就绪（兼容模式 WM_DROPFILES）")
+        except Exception as e:  # noqa
+            self._drop_hook = None
+            self._drag_diag(f"拖放初始化失败（仍可用按钮添加）：{e}")
+
+    def _on_tkdnd_drop(self, event):
+        """TkDND <<Drop>> 回调：解析 Tcl 列表格式的路径，入队后交给主线程轮询处理。"""
+        try:
+            data = event.data
+            if isinstance(data, str):
+                try:
+                    items = self.tk.splitlist(data)
+                except Exception:  # noqa
+                    items = [data]
+            else:
+                items = list(data or [])
+            for p in items:
+                if p:
+                    self._drop_queue.put(str(p))
+        except Exception as e:  # noqa
+            self._append_log(f"读取拖入内容失败：{e}")
+        # 一律按“复制”接收，绝不移动/删除资源管理器里的原文件
+        return _DND_COPY
+
+    def _on_native_drop(self, paths):
+        """兼容模式窗口过程里被调用：只入队，不在 Windows 消息回调中直接操作 Tk 控件。"""
+        for p in paths:
+            self._drop_queue.put(p)
+
+    def _poll_drops(self):
+        dropped = []
+        while True:
+            try:
+                dropped.append(self._drop_queue.get_nowait())
+            except queue.Empty:
+                break
+        if dropped:
+            if self.running:
+                self._append_log("正在压缩中，已忽略本次拖入；完成或取消后再拖入即可")
+            else:
+                self._handle_drop_paths(dropped)
+        try:
+            if self.winfo_exists():
+                self.after(120, self._poll_drops)
+        except Exception:  # noqa
+            pass
+
+    def _handle_drop_paths(self, paths):
+        """处理拖入的文件或文件夹：文件夹走文件夹逻辑，文件按类型自动归类。"""
+        if self.running:
+            return
+        seen = set()
+        dirs, files = [], []
+        for raw in paths:
+            p = os.path.abspath(raw.strip().strip('"')) if raw else ""
+            if not p:
+                continue
+            key = os.path.normcase(p)
+            if key in seen:
+                continue
+            seen.add(key)
+            if os.path.isdir(p):
+                dirs.append(p)
+            elif os.path.isfile(p):
+                files.append(p)
+        if dirs or files:
+            self._last_dir = os.path.dirname((dirs or files)[0]) or os.path.expanduser("~")
+            self._append_log(f"拖入：{len(dirs)} 个文件夹、{len(files)} 个文件")
+            if dirs:
+                self.add_folders(dirs)
+            if files:
+                self.add_files(files)
+        else:
+            self._append_log("拖入的内容不存在或不是文件/文件夹，已忽略")
 
     # -------------------------------------------------------- 列表/日志工具
     def _append_log(self, msg):
@@ -490,27 +718,38 @@ class App(ctk.CTk):
         for w in self.list_frame.winfo_children():
             w.destroy()
         if not self.sources:
-            self._empty_label = ctk.CTkLabel(self.list_frame, text="还没有添加内容。点「添加文件夹」弹出系统原生对话框（Ctrl/Shift 可一次多选多个文件夹）；「添加文件」同样支持多选。",
+            self._empty_label = ctk.CTkLabel(self.list_frame, text="还没有添加内容。点「添加文件夹」或「添加文件」选择；也可以直接把文件/文件夹从资源管理器拖到本窗口。",
                                              font=ctk.CTkFont(family=FONT_FAMILY, size=13), text_color=SUB, wraplength=900)
-            self._empty_label.grid(row=0, column=0, pady=120)
+            self._empty_label.grid(row=0, column=0, pady=104)
             self.lbl_summary.configure(text="")
             return
         total_compress = sum(s["n_files"] for s in self.sources)
         total_copy = sum(s["copy_files"] for s in self.sources)
+        total_archives = sum(s.get("archive_files", 0) for s in self.sources)
         total_bytes = sum(s["bytes"] for s in self.sources)
-        self.lbl_summary.configure(text=f"{len(self.sources)} 项 · {total_compress} 个压缩 · {total_copy} 个原样复制 · {human_size(total_bytes)}")
+        summary = f"{len(self.sources)} 项 · {total_compress} 张图片"
+        if total_archives:
+            summary += f" · {total_archives} 个压缩包"
+        summary += f" · {total_copy} 个原样复制 · {human_size(total_bytes)}"
+        self.lbl_summary.configure(text=summary)
         for i, s in enumerate(self.sources):
             row = ctk.CTkFrame(self.list_frame, fg_color="#FFFFFF", corner_radius=8, border_width=1, border_color=LINE)
             row.grid(row=i, column=0, sticky="ew", padx=4, pady=4)
             row.grid_columnconfigure(1, weight=1)
             is_missing = ((s["kind"] == "folder" and not os.path.isdir(s["path"]))
-                          or (s["kind"] == "file" and not os.path.isfile(s["path"])))
+                          or (s["kind"] in ("file", "archive") and not os.path.isfile(s["path"])))
             if is_missing:
                 badge, bgc, fgc = "不可用", "#FDF0E6", "#A2460F"
                 meta = "路径当前不可访问（磁盘未连接或已移动）· 接回磁盘后可直接续传"
             elif s["kind"] == "folder":
                 badge, bgc, fgc = "文件夹", "#E8F1FB", "#0B4F8A"
-                meta = f'{s["n_files"]} 个压缩 · {s["copy_files"]} 个原样复制 · {human_size(s["bytes"])}'
+                meta = f'{s["n_files"]} 张图片'
+                if s.get("archive_files", 0):
+                    meta += f' · {s["archive_files"]} 个压缩包（解压 → 压缩 → 重新打包）'
+                meta += f' · {s["copy_files"]} 个原样复制 · {human_size(s["bytes"])}'
+            elif s["kind"] == "archive":
+                badge, bgc, fgc = "压缩包", "#F1EAFE", "#6035A6"
+                meta = f'自动解压 → 压缩包内图片 → 重新打包（输出 {os.path.splitext(s["path"])[1].lower()}） · {human_size(s["bytes"])}'
             elif s["n_files"]:
                 badge, bgc, fgc = "文件", "#E3F5EF", "#0B6B5B"
                 meta = f'1 个待压缩文件 · {human_size(s["bytes"])}'
@@ -530,7 +769,8 @@ class App(ctk.CTk):
 
     def _set_controls_running(self, running):
         state = "disabled" if running else "normal"
-        for b in (self.btn_add_dir, self.btn_add_files, self.btn_clear, self.entry_dest, self.opt_workers):
+        for b in (self.btn_add_dir, self.btn_add_files, self.btn_clear, self.entry_dest, self.opt_workers,
+                  self.chk_recursive, self.chk_preserve, self.chk_archives):
             try:
                 b.configure(state=state)
             except Exception:  # noqa
@@ -592,11 +832,13 @@ class App(ctk.CTk):
             return False
 
     @staticmethod
-    def _scan_folder(path):
-        """返回 (压缩文件数, 压缩字节, 复制文件数, 复制字节)。"""
-        cn = cb = pn = pb = 0
+    def _scan_folder(path, include_subfolders=True, include_archives=False):
+        """返回 (压缩文件数, 压缩字节, 复制文件数, 复制字节, 压缩包数, 压缩包字节)。"""
+        cn = cb = pn = pb = an = ab = 0
         for dp, dn, fns in os.walk(path):
             dn[:] = [d for d in dn if d not in ("$RECYCLE.BIN", "System Volume Information")]
+            if not include_subfolders:
+                dn[:] = []
             for fn in fns:
                 full = os.path.join(dp, fn)
                 try:
@@ -606,9 +848,11 @@ class App(ctk.CTk):
                 ext = os.path.splitext(fn)[1].lower()
                 if ext in core.SRC_EXTS:
                     cn += 1; cb += sz
+                elif include_archives and ext in archives.ARCHIVE_EXTS:
+                    an += 1; ab += sz
                 else:
                     pn += 1; pb += sz
-        return cn, cb, pn, pb
+        return cn, cb, pn, pb, an, ab
 
     def add_folder(self, path):
         self.add_folders([path])
@@ -625,14 +869,24 @@ class App(ctk.CTk):
             if key in self._source_keys or any(s["kind"] == "folder" and self._is_under(path, s["path"]) for s in self.sources):
                 skipped += 1
                 continue
-            cn, cb, pn, pb = self._scan_folder(path)
-            if cn == 0 and pn == 0:
+            ns = self._classify_source(path)
+            if ns is None or ns["kind"] != "folder":
                 skipped += 1
                 continue
-            self.sources.append({"path": path, "kind": "folder", "n_files": cn, "copy_files": pn, "bytes": cb + pb})
+            # 新加入的是父文件夹：把列表中已被它完全覆盖的旧条目合并掉，避免重复输出
+            covered = [s for s in self.sources if self._is_under(s["path"], path)]
+            for old in covered:
+                self.sources.remove(old)
+                self._source_keys.discard(os.path.normcase(old["path"]))
+                self._append_log(f"已由新加入的父文件夹覆盖：{old['path']}")
+            self.sources.append(ns)
             self._source_keys.add(key)
             added += 1
-            self._append_log(f"添加文件夹：{path}（压缩 {cn} 个 · 原样复制 {pn} 个 · {human_size(cb + pb)}）")
+            detail = f'压缩 {ns["n_files"]} 张'
+            if ns.get("archive_files", 0):
+                detail += f' · 压缩包 {ns["archive_files"]} 个'
+            detail += f' · 原样复制 {ns["copy_files"]} 个 · {human_size(ns["bytes"])}'
+            self._append_log(f"添加文件夹：{path}（{detail}）")
         if skipped:
             self._append_log(f"已忽略 {skipped} 个重复/已包含/空文件夹")
         self._refresh_list()
@@ -640,7 +894,7 @@ class App(ctk.CTk):
 
     def add_files(self, paths):
         added = 0
-        comp = cp = 0
+        comp = cp = arc = 0
         for p in paths:
             p = os.path.abspath(p)
             key = os.path.normcase(p)
@@ -648,22 +902,24 @@ class App(ctk.CTk):
                 continue
             if any(s["kind"] == "folder" and self._is_under(p, s["path"]) for s in self.sources):
                 continue
-            try:
-                size = os.path.getsize(p)
-            except OSError:
+            ns = self._classify_source(p)
+            if ns is None or ns["kind"] == "folder":
                 continue
-            ext = os.path.splitext(p)[1].lower()
-            is_compress = ext in core.SRC_EXTS
-            self.sources.append({"path": p, "kind": "file", "n_files": 1 if is_compress else 0,
-                                 "copy_files": 0 if is_compress else 1, "bytes": size})
+            self.sources.append(ns)
             self._source_keys.add(key)
             added += 1
-            if is_compress:
+            if ns.get("archive_files", 0):
+                arc += 1
+            elif ns["n_files"]:
                 comp += 1
             else:
                 cp += 1
         if added:
-            self._append_log(f"添加文件：{added} 个（待压缩 {comp} 个 · 原样复制 {cp} 个）")
+            msg = f"添加文件：{added} 个（待压缩 {comp} 张"
+            if arc:
+                msg += f" · 压缩包 {arc} 个（解压 → 压缩 → 重新打包）"
+            msg += f" · 原样复制 {cp} 个）"
+            self._append_log(msg)
         self._refresh_list()
         self._save_session()
 
@@ -687,16 +943,24 @@ class App(ctk.CTk):
 
     # ------------------------------------------------------------- 构建任务
     def build_tasks(self, args, dest):
-        """返回 (copies, compress_tasks, fallback_map)。
+        """返回 (copies, compress_tasks, fallback_map, archive_tasks)。
 
         copies: [(idx, src, dst)]；compress_tasks: [(idx, src, dst, args)]；
-        fallback_map: {normcase(dst_webp): 原图回退副本路径}（压缩后没变小时把原图原样复制到这里）。
+        fallback_map: {normcase(dst_webp): 原图回退副本路径}（压缩后没变小时把原图原样复制到这里）；
+        archive_tasks: [(idx, src_archive, dst_archive)]（仅 process_archives=True 时）。
+        选项从 args.include_subfolders / args.preserve_structure / args.process_archives 读取
+        （缺省：递归、保留目录结构、不处理压缩包，保持 v1.6.2 行为）。
         """
         copies = []
         tasks = []
         fallbacks = {}
+        archive_tasks = []
         c_idx = 0
         t_idx = 0
+        a_idx = 0
+        include_sub = getattr(args, "include_subfolders", True)
+        preserve = getattr(args, "preserve_structure", True)
+        auto_arc = getattr(args, "process_archives", False)
 
         def unique_dst(dst, used):
             if os.path.normcase(dst) not in used:
@@ -715,42 +979,67 @@ class App(ctk.CTk):
         used_paths = set()
         for s in self.sources:
             if s["kind"] == "folder":
-                base = os.path.basename(s["path"].rstrip("\\/")) or "root"
-                name = base
-                k = 2
-                while os.path.normcase(name) in used_dirs:
-                    name = f"{base} ({k})"
-                    k += 1
-                used_dirs.add(os.path.normcase(name))
-                out_base = os.path.join(dest, name)
+                root = os.path.abspath(s["path"])
+                if preserve:
+                    base = os.path.basename(root.rstrip("\\/")) or "root"
+                    name = base
+                    k = 2
+                    while os.path.normcase(name) in used_dirs:
+                        name = f"{base} ({k})"
+                        k += 1
+                    used_dirs.add(os.path.normcase(name))
+                    out_base = os.path.join(dest, name)
+                else:
+                    out_base = dest
                 entries = []
-                for dp, dn, fns in os.walk(s["path"]):
-                    dn[:] = [d for d in dn if d not in ("$RECYCLE.BIN", "System Volume Information")]
-                    dn.sort()
-                    for fn in sorted(fns):
-                        full = os.path.join(dp, fn)
-                        entries.append((full, os.path.relpath(full, s["path"])))
-                # 第一遍：非支持格式原样复制，保留原始文件名（优先占位）
+                if include_sub:
+                    for dp, dn, fns in os.walk(root):
+                        dn[:] = [d for d in dn if d not in ("$RECYCLE.BIN", "System Volume Information")]
+                        dn.sort()
+                        for fn in sorted(fns):
+                            full = os.path.join(dp, fn)
+                            entries.append((full, os.path.relpath(full, root)))
+                else:
+                    # 只处理所选文件夹顶层，不进入任何子文件夹
+                    try:
+                        for fn in sorted(os.listdir(root)):
+                            full = os.path.join(root, fn)
+                            if os.path.isfile(full):
+                                entries.append((full, fn))
+                    except OSError:
+                        pass
+                # 第一遍：非支持格式原样复制 / 压缩包重新打包，保留原始文件名（优先占位）
                 for full, rel in entries:
                     ext = os.path.splitext(full)[1].lower()
-                    if ext not in core.SRC_EXTS:
-                        dst = os.path.join(out_base, rel)
-                        if os.path.normcase(dst) not in used_paths:
-                            used_paths.add(os.path.normcase(dst))
+                    if ext in core.SRC_EXTS:
+                        continue
+                    rel_out = rel if preserve else os.path.basename(rel)
+                    if auto_arc and ext in archives.ARCHIVE_EXTS:
+                        dst = unique_dst(os.path.join(out_base, rel_out), used_paths)
+                        a_idx += 1
+                        archive_tasks.append((a_idx, full, dst))
+                    else:
+                        dst = unique_dst(os.path.join(out_base, rel_out), used_paths)
+                        if dst is not None:
                             c_idx += 1
                             copies.append((c_idx, full, dst))
                 # 第二遍：支持格式压缩为 .webp，避开已复制的同名文件；同时预留原图回退副本路径
                 for full, rel in entries:
                     ext = os.path.splitext(full)[1].lower()
                     if ext in core.SRC_EXTS:
-                        orig_dst = unique_dst(os.path.join(out_base, rel), used_paths)
-                        cand = os.path.join(out_base, os.path.splitext(rel)[0] + ".webp")
+                        rel_out = rel if preserve else os.path.basename(rel)
+                        orig_dst = unique_dst(os.path.join(out_base, rel_out), used_paths)
+                        cand = os.path.join(out_base, os.path.splitext(rel_out)[0] + ".webp")
                         dst = unique_dst(cand, used_paths)
                         fallbacks[os.path.normcase(dst)] = orig_dst
                         t_idx += 1
                         tasks.append((t_idx, full, dst, args))
             else:
-                if s["n_files"]:
+                if s["kind"] == "archive" or s.get("archive_files", 0):
+                    dst = unique_dst(os.path.join(dest, os.path.basename(s["path"])), used_paths)
+                    a_idx += 1
+                    archive_tasks.append((a_idx, s["path"], dst))
+                elif s["n_files"]:
                     orig_dst = unique_dst(os.path.join(dest, os.path.basename(s["path"])), used_paths)
                     stem = os.path.splitext(os.path.basename(s["path"]))[0]
                     dst = unique_dst(os.path.join(dest, stem + ".webp"), used_paths)
@@ -768,11 +1057,20 @@ class App(ctk.CTk):
             except OSError:
                 return 0
         tasks.sort(key=_sz)
-        return copies, tasks, fallbacks
+        archive_tasks.sort(key=_sz)
+        return copies, tasks, fallbacks, archive_tasks
 
     # ------------------------------------------------------------ 进度保存
     def _restore_session(self, saved):
         """启动时恢复上次任务（来源列表、输出目录、进度提示），不重新扫描文件。"""
+        opt = saved.get("options") if isinstance(saved.get("options"), dict) else {}
+        if "include_subfolders" in opt:
+            self.include_subfolders_var.set(bool(opt.get("include_subfolders")))
+        if "preserve_tree" in opt:
+            self.preserve_tree_var.set(bool(opt.get("preserve_tree")))
+        if "archive_mode" in opt:
+            self.archive_mode_var.set(bool(opt.get("archive_mode")))
+        self._refresh_options_hint()
         restored = 0
         missing = 0
         for s in (saved.get("sources") or []):
@@ -782,13 +1080,14 @@ class App(ctk.CTk):
             kind = s.get("kind", "folder")
             try:
                 entry = {"path": p, "kind": kind, "n_files": int(s.get("n_files", 0)),
-                         "copy_files": int(s.get("copy_files", 0)), "bytes": int(s.get("bytes", 0))}
+                         "copy_files": int(s.get("copy_files", 0)),
+                         "archive_files": int(s.get("archive_files", 0)), "bytes": int(s.get("bytes", 0))}
             except Exception:  # noqa
                 continue
             # 路径暂不可访问也保留在列表里（外接盘未连接时不清空任务；接回后可继续，也可手动移除）
             if kind == "folder" and not os.path.isdir(p):
                 missing += 1
-            elif kind == "file" and not os.path.isfile(p):
+            elif kind in ("file", "archive") and not os.path.isfile(p):
                 missing += 1
             key = os.path.normcase(p)
             if key in self._source_keys:
@@ -832,6 +1131,7 @@ class App(ctk.CTk):
             data = {"version": STATE_VERSION, "saved_at": time.time(),
                     "sources": [dict(s) for s in self.sources],
                     "dest": dest_str, "workers": self.workers,
+                    "options": self._current_options(),
                     "job": job, "last_run": getattr(self, "_last_run", None)}
             save_state(data)
 
@@ -844,6 +1144,7 @@ class App(ctk.CTk):
                     "sources": getattr(self, "_run_sources", [dict(s) for s in self.sources]),
                     "dest": getattr(self, "_run_dest", self.dest_var.get()),
                     "workers": getattr(self, "_run_workers", self.workers),
+                    "options": dict(getattr(self, "_run_options", {}) or self._current_options()),
                     "job": job, "last_run": last_run}
             save_state(data)
 
@@ -872,7 +1173,7 @@ class App(ctk.CTk):
         missing_src = []
         for s in self.sources:
             p = s["path"]
-            if (s["kind"] == "folder" and not os.path.isdir(p)) or (s["kind"] == "file" and not os.path.isfile(p)):
+            if (s["kind"] == "folder" and not os.path.isdir(p)) or (s["kind"] in ("file", "archive") and not os.path.isfile(p)):
                 missing_src.append(p)
         if missing_src:
             shown = "\n".join(missing_src[:5])
@@ -910,6 +1211,10 @@ class App(ctk.CTk):
         if not os.path.isdir(dest):
             messagebox.showerror("输出文件夹不可用", "目标不是文件夹。")
             return
+        for s in self.sources:
+            if s["kind"] == "folder" and self._is_under(dest, s["path"]):
+                messagebox.showerror("输出文件夹不可用", "输出文件夹不能是所选文件夹，也不能位于所选文件夹内部。\n请选择其他位置，避免输出结果被再次扫描或覆盖原文件。")
+                return
         cwebp = find_tool("cwebp.exe")
         if not cwebp:
             messagebox.showerror("缺少组件", "找不到 cwebp.exe（应位于程序目录的 tools 文件夹）。")
@@ -926,14 +1231,20 @@ class App(ctk.CTk):
         self.status_var.set("正在扫描待处理文件…")
         self.detail_var.set("")
         self._append_log(f"开始：{len(self.sources)} 项来源 → {dest}（并行 {self.workers} 进程）")
+        self._append_log("处理选项：" + self._options_hint_var.get())
         self._save_session()
         self._run_sources = [dict(s) for s in self.sources]
         self._run_dest = self.dest_var.get().strip().strip('"')
         self._run_workers = self.workers
+        self._run_options = self._current_options()
         args = SimpleNamespace(
             cwebp=cwebp, gif2webp=gif2webp, dry_run=False, overwrite=True, keep_icc=False, no_sharp_yuv=False,
             jpg_quality=82, png_quality=85, effort=6, nl_level=60, nl_ratio=0.30,
             gif_mode="lossless", gif_quality=82, avif_quality=60, keep_larger=False, replace=False,
+            include_subfolders=self._run_options["include_subfolders"],
+            preserve_structure=self._run_options["preserve_tree"],
+            process_archives=self._run_options["archive_mode"],
+            sevenzip=find_tool("7za.exe"),
         )
         threading.Thread(target=self._worker, args=(args, dest, self.workers), daemon=True).start()
 
@@ -952,10 +1263,28 @@ class App(ctk.CTk):
         self.status_var.set(line1)
         self.detail_var.set(line2)
 
+    def _ui_archive_progress(self, snap):
+        self.progress.set(snap["frac"])
+        el = max(0.001, snap["elapsed"])
+        stage = snap["stage"]
+        if stage == "extract":
+            what = "正在解压…"
+        elif stage == "compress":
+            what = f"正在压缩包内图片 {snap['sub_done']} / {snap['sub_total']} · {snap['current']}"
+        elif stage == "pack":
+            what = "正在重新打包并校验…"
+        else:
+            what = ""
+        line1 = f"正在处理压缩包 {snap['archive_no']} / {snap['archive_count']}：{snap['archive_name']}"
+        line2 = (f"{what} · 已完成重打包 {snap['arch_ok']} 个 · 保留原包 {snap['arch_same']} 个 · "
+                 f"包内已压缩图片 {snap['img_ok']} 张 · 已用 {fmt_secs(el)}")
+        self.status_var.set(line1)
+        self.detail_var.set(line2)
+
     def _worker(self, args, dest, workers):
         t_start = time.time()
         try:
-            copies, tasks, fallbacks = self.build_tasks(args, dest)
+            copies, tasks, fallbacks, archive_tasks = self.build_tasks(args, dest)
         except Exception as e:  # noqa
             self.after(0, self._finish, {"fatal": str(e)})
             return
@@ -973,16 +1302,32 @@ class App(ctk.CTk):
         done_comp = st_pf["done_comp"]
         done_copy = st_pf["done_copy"]
         done_orig = st_pf["done_orig"]
-        done_existing = done_comp + done_copy + done_orig
+        done_archives = 0
+        rem_archives = []
+        for t in archive_tasks:
+            _, src_f, dst_f = t
+            try:
+                # 已重新打包且比原包小的新压缩包，或上次回退复制过来的原压缩包，都可直接续传
+                if (os.path.isfile(dst_f) and os.path.getsize(dst_f) > 0
+                        and os.path.getmtime(dst_f) >= os.path.getmtime(src_f) - 1
+                        and archives.is_valid_archive(dst_f)):
+                    done_archives += 1
+                    continue
+            except OSError:
+                pass
+            rem_archives.append(t)
+        archive_tasks = rem_archives
+        done_existing = done_comp + done_copy + done_orig + done_archives
         pf_sec = time.time() - t_start
 
         # 清理上次中断遗留的隐藏临时文件（只扫本次涉及的目标目录）
-        dst_dirs = {os.path.dirname(t[2]) for t in tasks} | {os.path.dirname(t[2]) for t in copies}
+        dst_dirs = ({os.path.dirname(t[2]) for t in tasks} | {os.path.dirname(t[2]) for t in copies}
+                    | {os.path.dirname(t[2]) for t in archive_tasks})
         cleaned = cleanup_stale_temps(dst_dirs)
         if cleaned:
             self.after(0, lambda n=cleaned: self._append_log(f"已清理上次中断遗留的临时文件 {n} 个"))
 
-        total = len(copies) + len(tasks)
+        total = len(copies) + len(tasks) + len(archive_tasks)
         all_total = done_existing + total
         if total == 0:
             last_run = {"started_at": t_start, "updated_at": time.time(),
@@ -990,20 +1335,28 @@ class App(ctk.CTk):
                         "all_total": all_total, "processed": done_existing,
                         "ok": 0, "copied": 0, "skip_larger": 0, "err": 0,
                         "done_existing": done_existing, "done_comp": done_comp,
-                        "done_copy": done_copy, "done_orig": done_orig}
+                        "done_copy": done_copy, "done_orig": done_orig, "done_archives": done_archives,
+                        "arch_ok": 0, "arch_same": 0, "arch_err": 0}
             self._save_run_progress(job_data, last_run)
             if done_existing:
                 self.after(0, self._finish, {"all_done": True, "done_existing": done_existing, "done_comp": done_comp,
-                                             "done_copy": done_copy, "done_orig": done_orig})
+                                             "done_copy": done_copy, "done_orig": done_orig, "done_archives": done_archives})
             else:
                 self.after(0, self._finish, {"fatal": "没有找到可处理的文件。"})
             return
         if done_existing:
-            self.after(0, lambda de=done_existing, dc=done_comp, dcp=done_copy, do=done_orig: self._append_log(
-                f"断点续传：跳过已完成 {de} 个（压缩 {dc} · 原样复制 {dcp} · 未变小原图 {do}），本次剩余 {total} 个，并行 {workers} 进程（核对耗时 {pf_sec:.1f}s）"))
+            done_detail = f"压缩 {done_comp} · 原样复制 {done_copy} · 未变小原图 {done_orig}"
+            if done_archives:
+                done_detail += f" · 压缩包 {done_archives}"
+            self.after(0, lambda de=done_existing, dd=done_detail: self._append_log(
+                f"断点续传：跳过已完成 {de} 个（{dd}），本次剩余 {total} 个，并行 {workers} 进程（核对耗时 {pf_sec:.1f}s）"))
         else:
+            todo = f"待压缩 {len(tasks)} · 原样复制 {len(copies)}"
+            if archive_tasks:
+                todo += f" · 压缩包 {len(archive_tasks)}"
+            pf_text = f"（核对耗时 {pf_sec:.1f}s）"
             self.after(0, lambda: self._append_log(
-                f"待处理 {total} 个文件（待压缩 {len(tasks)} · 原样复制 {len(copies)}），并行 {workers} 进程（核对耗时 {pf_sec:.1f}s）"))
+                f"待处理 {total} 个任务（{todo}），并行 {workers} 进程{pf_text}"))
         self.after(0, lambda: self.progress.set(0))
 
         done = ok = skip_larger = err = copied = 0
@@ -1016,14 +1369,19 @@ class App(ctk.CTk):
         errors = []
         cancelled = False
         last_flush = [0.0]
+        arch_ok = arch_same = arch_err = arch_imgs_ok = arch_imgs_kept = 0
+        arch_src_bytes = arch_out_bytes = 0
+        arch_modes = {}
 
         def make_last_run(status):
             return {"started_at": t_start, "updated_at": time.time(), "status": status,
                     "all_total": all_total,
-                    "processed": done_existing + ok + copied + skip_larger + err,
+                    "processed": min(all_total, done_existing + done),
                     "ok": ok, "copied": copied, "skip_larger": skip_larger, "err": err,
                     "done_existing": done_existing, "done_comp": done_comp,
-                    "done_copy": done_copy, "done_orig": done_orig}
+                    "done_copy": done_copy, "done_orig": done_orig, "done_archives": done_archives,
+                    "arch_ok": arch_ok, "arch_same": arch_same, "arch_err": arch_err,
+                    "arch_imgs_ok": arch_imgs_ok, "arch_imgs_kept": arch_imgs_kept}
 
         def flush_progress(status="running", force=False):
             now = time.time()
@@ -1156,6 +1514,82 @@ class App(ctk.CTk):
         elif self.cancel_event.is_set():
             cancelled = True
 
+        # ---------- 阶段 3：压缩包（解压 → 压缩包内图片 → 重新打包） ----------
+        if archive_tasks and not self.cancel_event.is_set() and not cancelled:
+            arch_count = len(archive_tasks)
+            for pos, (_a_idx, src_f, dst_f) in enumerate(archive_tasks, 1):
+                if self.cancel_event.is_set():
+                    cancelled = True
+                    break
+                archive_name = os.path.basename(src_f)
+                done_before = done
+
+                def _arc_progress(ev, _name=archive_name, _pos=pos, _done=done_before):
+                    now = time.time()
+                    stage = ev.get("stage", "")
+                    # 解压/打包事件一定显示；包内逐张进度限制刷新频率
+                    if stage == "compress" and now - self._last_ui < 0.08 and ev.get("done", 0) not in (0, ev.get("total", 0)):
+                        return
+                    self._last_ui = now
+                    if stage == "extract":
+                        weight = 0.04
+                    elif stage == "compress":
+                        weight = 0.10 + 0.76 * (ev.get("done", 0) / max(1, ev.get("total", 0)))
+                    elif stage == "pack":
+                        weight = 0.90
+                    else:
+                        weight = 0.99
+                    snap = {
+                        "frac": min(1.0, (_done + weight) / max(total, 1)), "elapsed": now - t_start,
+                        "stage": stage, "archive_no": _pos, "archive_count": arch_count, "archive_name": _name,
+                        "sub_done": ev.get("done", 0), "sub_total": ev.get("total", 0), "current": ev.get("current", ""),
+                        "arch_ok": arch_ok, "arch_same": arch_same, "img_ok": arch_imgs_ok,
+                    }
+                    self.after(0, self._ui_archive_progress, snap)
+
+                rec = archives.process_archive(pos, src_f, dst_f, args, sevenzip=getattr(args, "sevenzip", None),
+                                               cancel_event=self.cancel_event, progress_cb=_arc_progress, workers=workers)
+                st = rec.get("status", "error")
+                arch_src_bytes += rec.get("src_bytes", 0)
+                arch_out_bytes += rec.get("out_bytes", 0)
+                arch_imgs_ok += rec.get("images_ok", 0)
+                arch_imgs_kept += rec.get("images_kept", 0)
+                for k_mode, n_mode in (rec.get("modes") or {}).items():
+                    arch_modes[k_mode] = arch_modes.get(k_mode, 0) + n_mode
+                if st == "archive-cancelled":
+                    cancelled = True
+                    break
+                if st == "archive-ok":
+                    arch_ok += 1
+                    out_bytes += rec.get("out_bytes", 0)
+                    self.after(0, lambda r=rec: self._append_log(
+                        f"压缩包已重新打包：{os.path.basename(r['src'])}（{human_size(r['src_bytes'])} → {human_size(r['out_bytes'])}，"
+                        f"包内压缩图片 {r.get('images_ok', 0)} 张，保留原图 {r.get('images_kept', 0)} 张）"))
+                elif st == "archive-unchanged":
+                    arch_same += 1
+                    out_bytes += rec.get("out_bytes", 0)
+                    self.after(0, lambda r=rec: self._append_log(
+                        f"压缩包保留原样：{os.path.basename(r['src'])}（重打包未变小或没有可收益的图片，已原样复制到输出目录；"
+                        f"包内压缩 {r.get('images_ok', 0)} 张）"))
+                else:
+                    arch_err += 1
+                    err += 1
+                    errors.append({"src": rec.get("src", src_f), "err": rec.get("err", "压缩包处理失败")})
+                for ie in rec.get("errors") or []:
+                    err += 1
+                    errors.append({"src": os.path.join(rec.get("src", ""), str(ie.get("src", ""))), "err": str(ie.get("err", ""))})
+                done += 1
+                flush_progress()
+                now = time.time()
+                self._last_ui = now
+                snap = {
+                    "frac": min(1.0, done / max(total, 1)), "elapsed": now - t_start, "stage": "done",
+                    "archive_no": pos, "archive_count": arch_count, "archive_name": archive_name,
+                    "sub_done": 0, "sub_total": 0, "current": "",
+                    "arch_ok": arch_ok, "arch_same": arch_same, "img_ok": arch_imgs_ok,
+                }
+                self.after(0, self._ui_archive_progress, snap)
+
         elapsed = time.time() - t_start
         flush_progress("cancelled" if cancelled else "completed", force=True)
         result = {"total": total, "ok": ok, "copied": copied, "copied_bytes": copied_bytes, "skip_larger": skip_larger,
@@ -1163,7 +1597,10 @@ class App(ctk.CTk):
                   "errors": errors[:8], "elapsed": elapsed, "out_bytes": out_bytes, "ok_src_bytes": ok_src_bytes,
                   "ok_out_bytes": ok_out_bytes, "modes": modes, "cancelled": cancelled,
                   "done_existing": done_existing, "done_comp": done_comp, "done_copy": done_copy, "done_orig": done_orig,
-                  "all_total": all_total}
+                  "done_archives": done_archives, "all_total": all_total,
+                  "arch_ok": arch_ok, "arch_same": arch_same, "arch_err": arch_err, "arch_imgs_ok": arch_imgs_ok,
+                  "arch_imgs_kept": arch_imgs_kept, "arch_src_bytes": arch_src_bytes, "arch_out_bytes": arch_out_bytes,
+                  "arch_modes": arch_modes}
         self.after(0, self._finish, result)
 
     def _finish(self, res):
@@ -1180,8 +1617,11 @@ class App(ctk.CTk):
             self.progress.set(1.0)
             self.status_var.set(f"全部已完成：{de} 个输出已存在（断点续传），无需重新处理")
             self.detail_var.set("进度已保存；如需强制重压，可清空输出文件夹后重试")
-            msg = (f"断点续传：已完成 {de} 个（压缩 {res['done_comp']} · 原样复制 {res['done_copy']} · "
-                   f"未变小原图 {res.get('done_orig', 0)}），无需重新处理")
+            done_detail = (f"压缩 {res['done_comp']} · 原样复制 {res['done_copy']} · "
+                           f"未变小原图 {res.get('done_orig', 0)}")
+            if res.get("done_archives"):
+                done_detail += f" · 压缩包 {res['done_archives']}"
+            msg = f"断点续传：已完成 {de} 个（{done_detail}），无需重新处理"
             self._append_log(msg)
             if os.path.isdir(self.output_dir):
                 self.btn_open.configure(state="normal")
@@ -1192,18 +1632,29 @@ class App(ctk.CTk):
         total = res["total"]
         el = res["elapsed"]
         skip_b = res.get("skip_bytes", 0)
-        total_in = res["ok_src_bytes"] + res["copied_bytes"] + skip_b
-        total_out = res["ok_out_bytes"] + res["copied_bytes"] + skip_b
+        arch_ok = res.get("arch_ok", 0)
+        arch_same = res.get("arch_same", 0)
+        arch_err = res.get("arch_err", 0)
+        arch_done = arch_ok + arch_same + arch_err
+        total_in = res["ok_src_bytes"] + res["copied_bytes"] + skip_b + res.get("arch_src_bytes", 0)
+        total_out = res["ok_out_bytes"] + res["copied_bytes"] + skip_b + res.get("arch_out_bytes", 0)
         if res["cancelled"]:
             extra = f" · 未变小存原图 {skip_larger}" if skip_larger else ""
-            self.status_var.set(f"已取消：已完成 {ok + copied + skip_larger} / {total}（压缩 {ok} · 复制 {copied}{extra}）")
+            arch_extra = f" · 压缩包 {arch_done}" if arch_done else ""
+            self.status_var.set(f"已取消：已完成 {ok + copied + skip_larger + arch_done} / {total}（压缩 {ok} · 复制 {copied}{extra}{arch_extra}）")
             self.detail_var.set(f"输出 {human_size(res['out_bytes'])} · 用时 {fmt_secs(el)} · 进度已保存，下次自动续传")
-            self._append_log(f"已取消：压缩 {ok} · 复制 {copied} / 共 {total}，输出 {human_size(res['out_bytes'])}，用时 {fmt_secs(el)}")
+            self._append_log(f"已取消：压缩 {ok} · 复制 {copied} · 压缩包 {arch_done} / 共 {total}，输出 {human_size(res['out_bytes'])}，用时 {fmt_secs(el)}")
             self._append_log("进度已保存：下次打开会自动恢复任务，点「开始压缩」即可直接续传")
         else:
             pct = (1 - total_out / total_in) * 100 if total_in else 0.0
             self.progress.set(1.0)
             msg = f"完成：压缩成功 {ok} 张"
+            if arch_ok:
+                msg += f" · 压缩包重打包 {arch_ok} 个"
+                if res.get("arch_imgs_ok"):
+                    msg += f"（包内压缩图片 {res['arch_imgs_ok']} 张）"
+            if arch_same:
+                msg += f" · 压缩包保留原样 {arch_same} 个（重新打包未变小）"
             if copied:
                 msg += f" · 原样复制 {copied} 个"
             if skip_larger:
@@ -1214,12 +1665,14 @@ class App(ctk.CTk):
                 msg += f" · 失败 {res['err']} 个"
             self.status_var.set(msg)
             detail = (f"{human_size(total_in)} → {human_size(total_out)}（-{pct:.1f}%）· "
-                      f"用时 {fmt_secs(el)}（{(ok + copied + skip_larger) / max(el, 0.001):.1f} 文件/s）")
+                      f"用时 {fmt_secs(el)}（{(ok + copied + skip_larger + arch_done) / max(el, 0.001):.1f} 文件/s）")
             self.detail_var.set(detail)
             self._append_log(msg)
             self._append_log(detail)
             if res["modes"]:
                 self._append_log("编码模式：" + "，".join(f"{k}×{v}" for k, v in sorted(res["modes"].items())))
+            if res.get("arch_modes"):
+                self._append_log("压缩包内编码模式：" + "，".join(f"{k}×{v}" for k, v in sorted(res["arch_modes"].items())))
             for e in res["errors"]:
                 self._append_log(f"失败：{os.path.basename(e['src'])} — {e['err']}")
         if os.path.isdir(self.output_dir):
@@ -1238,6 +1691,12 @@ class App(ctk.CTk):
                 return
             self.cancel_event.set()
             core.terminate_active()
+        if self._drop_hook is not None:
+            try:
+                self._drop_hook.uninstall()
+            except Exception:  # noqa
+                pass
+            self._drop_hook = None
         try:
             self._save_session()
         except Exception:  # noqa
@@ -1246,8 +1705,20 @@ class App(ctk.CTk):
 
 
 def main():
-    app = App()
-    app.mainloop()
+    try:
+        app = App()
+        app.mainloop()
+    except BaseException:
+        # 可选诊断：设置 WEBP_FORGE_ERROR_LOG 时把启动/运行异常写入文件
+        err_path = os.environ.get("WEBP_FORGE_ERROR_LOG", "").strip()
+        if err_path:
+            try:
+                import traceback
+                with open(err_path, "w", encoding="utf-8") as f:
+                    f.write(traceback.format_exc())
+            except Exception:  # noqa
+                pass
+        raise
 
 
 if __name__ == "__main__":
