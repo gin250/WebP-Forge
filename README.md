@@ -14,7 +14,7 @@ Add folders or files (or simply drag them into the window), pick an output folde
 - **Scan & output options (v1.7)** —
   - **包括子文件夹 / Include subfolders**: on by default. When off, only the top level of each selected folder is processed.
   - **保留目录结构 / Keep directory structure**: on by default. When off, all outputs from folder sources go directly into the output folder; name collisions get ` (2)`, ` (3)`… suffixes. (Standalone files are always written directly to the output folder.) Original-file fallback copies for images that would not shrink follow the same rules.
-- **Optional automatic archive pipeline (ZIP / 7Z, v1.7)** — tick **自动解压压缩包并重新打包** and every added `.zip` / `.7z` (including archives found inside selected folders) is extracted into an isolated temp folder, every image inside is compressed with the same fixed presets, and the result is repacked in the same format. Non-image files are kept byte-for-byte, images that would not shrink stay untouched, internal sub-folders and empty folders are preserved, and name clashes (e.g. an existing `a.webp`) are resolved with ` (2)`, ` (3)`… Only the rebuilt archive is written to the output folder; the original archive is never modified. If repacking does not make the archive smaller (or no image shrank), the original archive is copied unchanged instead. Output keeps the archive's name and layout: a dragged `album.zip` becomes `<output>\album.zip`; `photos\set\album.7z` under a selected `photos` folder becomes `<output>\photos\set\album.7z`.
+- **Optional automatic archive pipeline (ZIP / 7Z / RAR→ZIP, v1.9)** — tick **自动解压压缩包并重新打包** and every added `.zip`, `.7z`, `.rar` / `.RAR` (including archives found inside selected folders) is extracted into an isolated temp folder, every image inside is compressed with the same fixed presets, and the result is repacked. `.zip` stays `.zip`, `.7z` stays `.7z`, and **RAR/RAR5 is always repacked as a genuine `.zip`** (even when the ZIP is not smaller or no image shrank). Non-image files are kept byte-for-byte, images that would not shrink stay their original bytes, internal sub-folders and empty folders are preserved, and name clashes (e.g. an existing `a.webp`, or an archive directory named `a.webp/`) are resolved with ` (2)`, ` (3)`… Images inside one archive are encoded in parallel using the app's worker count. Only rebuilt output archives are written; the original archive is never modified. For same-format ZIP/7Z, if repacking does not make the archive smaller (or no image shrank), the original archive is copied unchanged. Output layout: `album.zip → <output>\album.zip`, `album.rar → <output>\album.zip`, `photos\set\album.7z → <output>\photos\set\album.7z`.
 - **Fixed presets tuned on real data** (200-image benchmark):
 
   | Input | What happens |
@@ -24,13 +24,13 @@ Add folders or files (or simply drag them into the window), pick an output folde
   | GIF | `gif2webp` **lossless** with `-min_size`: pixel-identical, timing and loop preserved, duplicate frames merged |
   | BMP | Decoded to a temporary PNG, then the PNG preset |
   | JPG / PNG / TIFF / BMP that would get **bigger** as WebP | Compressed result is discarded and the **original file is copied as-is** (same name/extension, `name (2).jpg` on collision) — the output folder stays a complete replacement for the source |
-| Anything else (incl. existing `.webp`) | Copied to the output **as-is**, byte for byte — nothing is lost |
+  | Anything else (incl. existing `.webp`) | Copied to the output **as-is**, byte for byte — nothing is lost |
 
 - **Safe by default** — originals are never modified or deleted; if an image wouldn't get smaller as WebP, the original is copied to the output as-is (so the output folder is a complete replacement for the source); a name collision (e.g. `a.jpg` + existing `a.webp`) is resolved by naming the converted file `a (2).webp`.
-- **Safe archive handling** — archives are only unpacked into a private temp work folder which is cleaned up afterwards. Absolute / `..` paths, drive letters and symlink entries inside ZIPs are rejected (zip-slip protection), CRC errors and encrypted / corrupt archives are reported, and the original archive is copied unchanged as a fallback. Archives nested inside archives are treated as ordinary files (not recursively processed). RAR and other formats are not auto-processed — they are copied as-is.
+- **Safe archive handling (v1.9 hardened)** — archives are only unpacked into a private random-named temp work folder which is cleaned up afterwards. ZIP entries are preflighted for absolute / `..` paths, drive letters, symlink mode, entry count/depth and declared size, then checked again while streaming CRC-verified bytes. After 7Z/RAR extraction every path is checked against the real extraction root, and symlinks / Windows reparse points / junctions / non-regular files are rejected. Extraction is limited to **32 GiB and 1000× the original archive size** (with a 256 MiB allowance for tiny high-ratio archives; constants `DEFAULT_MAX_EXTRACT_BYTES`, `DEFAULT_MAX_EXTRACT_RATIO`, overridable through `args.max_extract_bytes` / `args.max_extract_ratio`, 0 disables). Oversize/bomb, corrupt, encrypted or unsafe archives are reported and fall back to an untouched copy of the original (`<stem>.rar` keeps its `.rar` extension; it is never disguised as `.zip`). Archives nested inside archives are treated as ordinary files.
 - **Fast without freezing your PC** — parallel encoder processes (default: CPU threads − 2, adjustable 1–N in the app), all running at *below-normal* priority. Idle cores are fully used; foreground apps still win.
-- **Total progress + Pause/Continue + Cancel (v1.8)** — a dedicated progress area shows a prominent **总进度 / Total progress** bar with `completed / total items · percent · state`, covering items already completed by resume and fractional progress inside a ZIP/7Z job, plus a thinner **当前阶段 / Current stage** bar. While a run is active, Start is locked and separate **暂停 / Pause** and **取消压缩 / Cancel** buttons are enabled. Pause is cooperative: no new files/images are dispatched; work already in flight safely finishes (never corrupts partial output), then the UI shows 已暂停 and all completed outputs are kept. Press **继续 / Continue** to resume from the paused task without redoing completed work. Cancel works both while running and while paused, stops active encoders/archives, keeps completed outputs, and the next Start resumes by the existing checkpoint mechanism. Pausing inside an archive checkpoints before the next image; temporary work is cleaned automatically on cancel/exit.
-- **Cancel + resume, with saved progress** — stop anytime or just close the app: finished outputs are already safely written. Your sources, destination and progress are saved automatically (`%LOCALAPPDATA%\WebPForge\session.json`); reopen the app and just press **Start** to continue. Completed outputs (both `.webp` results and copied originals for images that didn't shrink) are verified in parallel and skipped (~9 s for 80k files on an HDD), stale hidden temp files are cleaned up, and changed sources are reconverted.
+- **Total progress + Pause/Continue + Cancel (v1.8, improved v1.9)** — the **总进度 / Total progress** bar shows `completed / total items · percent · state`, including resumed outputs and fractional progress inside ZIP/7Z/RAR jobs; a thinner **当前阶段 / Current stage** bar tracks the active phase. Start is locked during a run; separate **暂停 / Pause** and **取消压缩 / Cancel** buttons are enabled. Pause stops dispatching new copies/images; in-flight items finish safely, then progress freezes and completed outputs remain. **继续 / Continue** resumes without redoing work. Cancel works while running or paused; active encoders are terminated and never counted as completed. Inside archives, ZIP chunk reads/writes check pause/cancel at every block. A long 7-Zip extraction, compression or integrity test is killed promptly on Cancel; on Pause the external 7-Zip stage is stopped, its partial output discarded, and that stage restarts automatically after Continue. Completed images within an archive are kept across pause. Temporary folders are removed on cancel/error/exit.
+- **Cancel + resume, with verified progress (v1.9)** — finished outputs are already safely written. Sources, destination, options and progress are saved (`%LOCALAPPDATA%\WebPForge\session.json`); reopen and press **Start** to continue. Completed image outputs and fallback originals are verified and skipped. Archive outputs are skipped only when the session has a matching signed result record (`archive-ok`, or confirmed no-benefit `archive-unchanged`) plus unchanged source size/mtime and output size/mtime. Failed archives (`error`), outputs with no record (legacy/old-mode copies) are always retried; missing `7z.exe` then installing it later will reprocess the 7Z. Offline sources are kept even when scan options are toggled.
 - **Single-file exe, no install, no network** — everything (encoders, 7-Zip and tkdnd included) is bundled in one self-contained executable.
 
 > Note on GPU: WebP encoding via libwebp is CPU-only; there is no GPU encoding path, so the app deliberately uses none. Performance comes from multi-process CPU parallelism.
@@ -39,12 +39,12 @@ Add folders or files (or simply drag them into the window), pick an output folde
 
 ## Download & use
 
-1. Run **`WebP-Forge-v1.8.0.exe`** (built in `dist/` from this source tree), or build it yourself with the command below. Upstream [fengziX releases](https://github.com/fengziX/WebP-Forge/releases/latest) do not include the v1.7/v1.8 additions yet.
+1. Download **`WebP-Forge-v1.9.0.exe`** from this fork's [v1.9.0 Release](https://github.com/gin250/WebP-Forge/releases/tag/v1.9.0) (or build it yourself with the command below). Upstream [fengziX releases](https://github.com/fengziX/WebP-Forge/releases/latest) do not include the v1.7–v1.9 fork additions.
 2. Double-click it (Windows 10/11, 64-bit). The first launch takes 1–3 seconds to unpack.
    The exe is unsigned, so SmartScreen may show *"Windows protected your PC"* → **More info → Run anyway**.
-3. Add or drag in folders/files/ZIP/7Z → pick your options and output folder → **Start**.
+3. Add or drag in folders/files/ZIP/7Z/RAR → pick your options and output folder → **Start**. Drag files into the window content, and do not run the app elevated when dragging from a normal Explorer.
 
-During a run you get a progress bar, speed, ETA and a log. Press **Cancel** at any time; completed files stay valid and the next run resumes automatically.
+During a run you get total + current-stage progress, speed, ETA and a log. **Pause/Continue** freezes dispatch and resumes; **Cancel** stops active work; completed files stay valid and the next Start resumes automatically.
 
 ---
 
@@ -63,7 +63,7 @@ python convert_to_webp.py --src "D:\pictures" --replace --workers 12
 Useful options: `--jpg-quality 85`, `--png-quality 90`, `--effort 4` (faster), `--keep-icc`,
 `--gif-mode mixed|lossy|avif|skip` (GIF experiments: `mixed` is lossy WebP, `avif` writes animated AVIF and is much smaller but needs a player that supports it).
 
-> The v1.7/v1.8 options (include subfolders, keep directory structure, archive extract → compress → repack, drag-and-drop, total progress and pause/continue/cancel) live in the GUI. The CLI keeps its original recursive-mirror behaviour.
+> The v1.7–v1.9 features (include subfolders, keep directory structure, ZIP/7Z/RAR archive pipeline, drag-and-drop, total progress and pause/continue/cancel) live in the GUI. The CLI keeps its original recursive-mirror behaviour.
 
 ---
 
@@ -73,11 +73,11 @@ Requires **Python 3.10+** (tested on 3.14) on Windows x64.
 
 ```powershell
 pip install -r requirements.txt
-python scripts/fetch_tools.py     # downloads official cwebp.exe + gif2webp.exe + 7za.exe into tools/
+python scripts/fetch_tools.py     # downloads official cwebp.exe + gif2webp.exe + 7z.exe + 7z.dll into tools/
 python webp_gui.py
 ```
 
-`fetch_tools.py` pulls the official Windows x64 zip from Google's libwebp release storage (only the two encoder tools are extracted), then pulls the official 7-Zip 23.01 "extra" package from 7-zip.org and extracts its x64 console `7za.exe` (needed only for `.7z` archives; ZIP works without it). The binaries are not committed to this repo.
+`fetch_tools.py` pulls the official Windows x64 zip from Google's libwebp release storage (only the two encoder tools are extracted), then downloads the official **7-Zip 26.06 x64** package from 7-zip.org. Both the bootstrap `7zr.exe` and the 26.06 installer are verified against pinned SHA-256 values before execution/extraction (the installer digest matches GitHub's official release asset). It extracts `7z.exe`, the full `7z.dll` (with RAR/RAR5 decoders) and `7zip-License.txt` into `tools/`; it never installs 7-Zip system-wide. `.zip` works without 7-Zip, `.7z` and `.rar` need both `7z.exe` and `7z.dll`. Binaries are not committed to this repo.
 
 Drag-and-drop uses **tkinterdnd2** (its native tkdnd backend, OLE2 `IDropTarget` on Windows). This is required because CustomTkinter's interface is made of many child windows; the older `WM_DROPFILES` method only registered the Tk root and could miss real Explorer drops over controls. `win_drag_drop.py` remains only as a dependency-free fallback when tkinterdnd2 is unavailable. `requirements.txt` lists `pillow`, `customtkinter` and `tkinterdnd2`.
 
@@ -91,7 +91,7 @@ pyinstaller --noconfirm --clean --onefile --console --hide-console hide-early --
   --hidden-import PIL.Image --hidden-import PIL.PngImagePlugin webp_gui.py
 ```
 
-The result is `dist/WebP-Forge.exe`. `tools/` contains `cwebp.exe`, `gif2webp.exe`, `7za.exe` and the 7-Zip license text; all are bundled by `--add-data "tools;tools"`. `--console --hide-console hide-early` hides the console immediately while avoiding overlay-hook crashes seen with the `--windowed` bootloader on some systems. (Encoders and 7-Zip run at below-normal priority without console windows, which the source already does.) If a one-file build is copied into a folder whose path contains non-ASCII characters and fails with "Could not create temporary directory", copy it to an ASCII-only path such as `%LOCALAPPDATA%\Programs\WebP-Forge\`.
+The result is `dist/WebP-Forge.exe`. `tools/` contains `cwebp.exe`, `gif2webp.exe`, `7z.exe`, `7z.dll` and `7zip-License.txt`; all are bundled by `--add-data "tools;tools"` (the upstream license requires reproducing its notice in binary redistributions). `--console --hide-console hide-early` hides the console immediately while avoiding overlay-hook crashes seen with the `--windowed` bootloader on some systems. (Encoders and 7-Zip run at below-normal priority without console windows.) If a one-file build is copied into a folder whose path contains non-ASCII characters and fails with "Could not create temporary directory", copy it to an ASCII-only path such as `%LOCALAPPDATA%\Programs\WebP-Forge\`.
 
 ---
 
@@ -100,10 +100,10 @@ The result is `dist/WebP-Forge.exe`. `tools/` contains `cwebp.exe`, `gif2webp.ex
 ```
 webp_gui.py             Windows GUI (CustomTkinter, Chinese UI)
 convert_to_webp.py      converter core + CLI (cwebp / gif2webp / Pillow for BMP)
-archive_pipeline.py     safe ZIP / 7Z extract → compress images → repack pipeline
+archive_pipeline.py     safe ZIP / 7Z / RAR→ZIP extract → parallel compress images → repack pipeline
 win_folder_dialog.py    native multi-select folder dialog (Windows COM, pure ctypes)
 win_drag_drop.py        legacy WM_DROPFILES fallback (primary drag-drop is tkinterdnd2/tkdnd)
-scripts/fetch_tools.py  downloads official cwebp.exe / gif2webp.exe / 7za.exe into tools/
+scripts/fetch_tools.py  downloads official libwebp + hash-pinned 7-Zip 26.06 (7z.exe, 7z.dll)
 tests/test_features.py  regression tests (options, drag-drop helpers, archive pipeline)
 requirements.txt        runtime Python dependencies for running from source
 app_icon.ico            application icon
@@ -117,12 +117,15 @@ LICENSE                 MIT
 ## Notes & limitations
 
 - If an external drive is disconnected or a saved source path is missing, the app keeps the saved task, marks unavailable sources in the list, and tells you exactly which source path or which drive (`X:\`) is missing instead of showing a raw `WinError 3`.
+- Output-layout guard: the destination may not equal, be inside, or be the parent/ancestor of a selected folder source when the effective output root would overlap it. Example: source `D:\pics` with destination `D:\` is rejected before any directory or file is written.
 - Windows 10/11 x64 only; the UI text is currently Chinese.
-- Archive auto-processing supports `.zip` and `.7z` only. RAR, TAR, password-protected or multi-volume archives are not repacked (ordinary files are copied untouched). `.7z` needs `tools/7za.exe` from `fetch_tools.py` / the bundled exe; if it is missing, the original `.7z` is copied unchanged and the failure is logged.
+- Archive auto-processing supports `.zip`, `.7z`, and `.rar` (RAR4/RAR5 extraction through official 7-Zip 26.06; output is always `.zip`). RAR is never created by WebP Forge. TAR/other containers, password-protected, or multi-volume archives are not processed automatically; they are logged as errors and fall back to the untouched original. `.7z`/`.rar` need both `tools/7z.exe` and `tools/7z.dll` from `fetch_tools.py` / the bundled exe.
+- Archive extraction limits default to 32 GiB and 1000× original size with a 256 MiB minimum allowance; they are safety ceilings for untrusted archives, not a promise that a 32 GiB archive fits your disk. Free working space on the system temp drive should exceed the extracted size. To raise/lower limits programmatically use `args.max_extract_bytes` and `args.max_extract_ratio` (0 disables that limit). Images inside an archive are compressed in parallel with the same worker count as ordinary images.
 - EXIF orientation is not applied (metadata is stripped) — rotate photos with orientation ≠ 1 beforehand.
 - TIFF is routed through cwebp but wasn't present in the test library; 16-bit PNG / multi-page TIFF are untested.
 - Upgrading from v1.6.1 or earlier: re-run the same task once — for any images that didn't shrink, the original will be copied to the output folder at that time (source files must still be in place).
-- Third-party components: [libwebp](https://developers.google.com/speed/webp/) (`cwebp`, `gif2webp`; BSD-3-Clause), [7-Zip](https://www.7-zip.org/) 23.01 Extra (`7za.exe`; GNU LGPL-2.1+, license text is written to `tools/7zip-License.txt`), [tkinterdnd2](https://pypi.org/project/tkinterdnd2/) / tkdnd (MIT-style), CustomTkinter (MIT), Pillow (HPND), PyInstaller bootloader (GPL-2.0 with bundling exception). The built exe bundles libwebp, 7-Zip tools and tkdnd; their license terms apply.
+- Upgrading from v1.8.0: archive resume now uses verified per-task result records. Existing archive outputs without a record are deliberately reprocessed once; failed fallback copies are retried on the next Start. Checkpoints and image conversions from v1.8 remain valid. The older `tools/7za.exe` is replaced by `7z.exe` + `7z.dll`; re-run `fetch_tools.py` or use the v1.9 exe.
+- Third-party components: [libwebp](https://developers.google.com/speed/webp/) (`cwebp`, `gif2webp`; BSD-3-Clause), [7-Zip](https://www.7-zip.org/) 26.06 (`7z.exe`, `7z.dll`; GNU LGPL-2.1-or-later with unRAR restriction in the DLL; full license in `tools/7zip-License.txt` and embedded in the exe), [tkinterdnd2](https://pypi.org/project/tkinterdnd2/) / tkdnd (MIT / permissive), CustomTkinter (MIT), Pillow (HPND), PyInstaller bootloader (GPL-2.0 with bundling exception). See [LICENSE](LICENSE) for the bundled component notices.
 
 ## License
 
@@ -132,16 +135,22 @@ LICENSE                 MIT
 
 ## 中文简介
 
-- **v1.8.0** 在官方上游 v1.6.2 基础上加入本仓库的扩展，同时完整保留上游的会话/进度自动保存、并行续传核对、离线来源保留和「没变小则复制原图」：运行 `dist\WebP-Forge-v1.8.0.exe`，或按下文自行构建；上游 Releases 里的旧版尚不包含这些扩展。Windows 10/11 64 位，未签名程序 SmartScreen 选「更多信息 → 仍要运行」。
-- **添加方式**：「添加文件夹」支持系统原生多选（Ctrl/Shift）；「添加文件」支持多选；也可以直接把一个或多个文件/文件夹从资源管理器拖进窗口。拖放使用 tkinterdnd2 的原生 tkdnd（Windows OLE2）后端，v1.8 exe 已内置；从源码运行需 `pip install -r requirements.txt`。启动后日志会显示「拖放已就绪」。
+- **v1.9.0** 基于上游 v1.6.2 + v1.7/v1.8 扩展，修复第三方代码审查全部问题，并新增 **RAR/RAR5 自动解压 → 压缩包内图片 → 重新打包为 ZIP**。从本 fork 的 [v1.9.0 Release](https://github.com/gin250/WebP-Forge/releases/tag/v1.9.0) 下载 `WebP-Forge-v1.9.0.exe`，或按下文自行构建；上游 Releases 不包含这些扩展。Windows 10/11 64 位，未签名程序 SmartScreen 选「更多信息 → 仍要运行」。
+- **添加方式**：「添加文件夹」支持系统原生多选（Ctrl/Shift）；「添加文件」支持多选；也可以直接把一个或多个文件/文件夹从资源管理器拖到窗口内容区域。拖放使用 tkinterdnd2 的原生 tkdnd（Windows OLE2）后端，v1.9 exe 已内置；从源码运行需 `pip install -r requirements.txt`。启动后日志会显示「拖放已就绪」。从普通权限的资源管理器拖入时不要以管理员身份运行本程序。
 - **处理选项（界面第二行）**：
   - ☑ **包括子文件夹**：默认开启；取消后只处理所选文件夹最顶层，不进入任何子文件夹。
   - ☑ **保留目录结构**：默认开启，输出为 `输出目录\所选文件夹名\原始相对路径`；取消后所有结果平铺到输出目录根下，重名自动追加 ` (2)`、` (3)`…（扩展名保持不变），未变小原图的回退副本同样遵循此规则。
-  - ☐ **自动解压压缩包并重新打包**：默认关闭；开启后支持 `.zip` 和 `.7z`。拖入压缩包，或所选文件夹里含有压缩包，程序会自动在隔离的临时目录解压 → 用同样的固定规则压缩包内图片 → 以原格式重新打包，只把新压缩包写到输出目录。压缩包内非图片文件原样保留、没变小的图片保留原图、子目录（含空目录）保留；已有 `a.webp` 与 `a.jpg` 转换结果重名时，原文件保留，转换结果改名 `a (2).webp`。原压缩包永不改动；如果重打包后没变小或没有图片缩小，则原样复制一份原压缩包到输出目录。损坏、加密或含不安全路径的压缩包会回退为原样复制并在日志中报错。`album.zip → 输出目录\album.zip`；不会递归处理“压缩包里的压缩包”，RAR 等其他格式按普通文件处理。
+  - ☐ **自动解压压缩包并重新打包（ZIP / 7Z；RAR→ZIP）**：默认关闭；开启后支持 `.zip`、`.7z`、`.rar`/`.RAR`（含大小写扩展名），压缩包可单独拖入，也可位于所选文件夹中。程序在隔离的随机临时目录解压 → 用同样的固定规则压缩包内图片 → 重新打包，只把新压缩包写到输出目录。**ZIP 保持 ZIP、7Z 保持 7Z；RAR/RAR5 始终产出真正的新 ZIP**，即使重打包后的 ZIP 没有比原 RAR 小、或包内没有图片变小，也照常输出 ZIP，不丢原图。原压缩包永不改动。包内非图片文件字节不变，没变小的图片保留原图，子目录（含空目录）保留；已有 `a.webp`（包括同名目录）与 `a.jpg` 转换结果重名时原内容保留，转换结果自动改名 `a (2).webp`。同一压缩包内多张图片按界面设定的并行数同时压缩。同格式 ZIP/7Z 若重打包没变小或没有图片缩小，则原样复制原压缩包到输出目录；RAR 转换失败时原 RAR 以 `.rar` 回退副本保留，绝不会把 RAR 字节伪装成 `.zip`。示例：`album.zip → 输出目录\album.zip`、`album.rar → 输出目录\album.zip`、`photos\set\album.7z → 输出目录\photos\set\album.7z`。不会递归处理“压缩包里的压缩包”。
 - 固定规则：JPG/JPEG/TIFF → q82；PNG → q85（有损不划算时自动改用 near-lossless 60 取更小者）；GIF → 无损动图 WebP（保留时长与循环）；BMP → q85；其他格式（含已有 `.webp`）原样复制到输出目录；支持的图片若压缩后反而没变小，则把原图原样复制到输出目录（保持原名/扩展名），不丢图。
 - 原文件永不修改；压缩后没变小的原图会被原样复制到输出目录（输出目录可完整替代源目录，压缩完可放心删除待压缩）；同名冲突时原文件保留原名，转换结果自动加 `(2)`。
 - 并行进程数可在界面 1–CPU 线程数之间调整（默认 CPU−2，低优先级运行，不卡前台）。
-- **总进度条 + 暂停/继续 + 取消按钮（v1.8）**：运行区上方新增独立的「总进度」粗进度条，右侧显示类似 `6 / 16 项 · 37% · 已暂停`，包含续传时已经完成的输出以及压缩包内部的阶段进度；下方保留较细的「当前阶段」进度条。运行时「开始压缩」锁定，旁边的「暂停」与「取消压缩」独立可用。点击「暂停」后不再派发新任务，等正在处理的文件/图片安全收尾即停在暂停状态（不会留下半成品），按钮变为「继续」；点「继续」从断点接着处理，已完成项不重做。暂停中也可直接「取消压缩」；取消会终止正在运行的编码器，已完成结果保留，下次点「开始压缩」按断点续传补齐剩余文件。压缩包任务在解压后及每张图片之间都可暂停；取消或退出时临时目录自动清理。
-- 「取消压缩」或关窗口都安全，进度自动保存；下次打开会自动恢复上次的来源列表、输出目录与进度，直接点「开始压缩」即可续传（已完成的 .webp 与未变小原图副本都会跳过）。
-- 想用源码运行：`pip install -r requirements.txt` → `python scripts/fetch_tools.py`（同时下载 `7za.exe`）→ `python webp_gui.py`。
+- **总进度条 + 暂停/继续 + 取消按钮（v1.8，v1.9 加固）**：上方粗条为「总进度」，右侧显示如 `6 / 16 项 · 37% · 已暂停`，包含续传已完成项和压缩包内部阶段进度；下方细条为「当前阶段」。运行时「开始压缩」锁定，「暂停/继续」「取消压缩」独立可用。暂停不再派发新任务，正在处理的文件/图片安全收尾；点继续从断点接着做。压缩包内 ZIP 读写按块检查暂停/取消；耗时的 7-Zip 解压、打包或完整性测试会立即被取消终止；暂停时会停止外部 7-Zip 阶段并丢弃该阶段半成品，继续后自动重跑该阶段，已完成的图片不重做。暂停中可直接取消；正在编码但被中断的任务不会计入已完成，也不留半成品；下次开始按断点续传补齐。
+- **安全与续传（v1.9）**：
+  - 输出目录校验覆盖“保留目录结构/平铺”的真实输出根；输出根等于、位于或包含任何源文件夹时，在创建输出目录、写任何文件之前拒绝。例如源 `D:\pics`、输出选 `D:\` 会被拒绝。
+  - 解压默认上限 32 GiB、原包体积 1000 倍（小包至少允许 256 MiB；可通过程序参数 `max_extract_bytes` / `max_extract_ratio` 调整，0 关闭对应限制）。ZIP 写盘前预检声明大小、路径、符号链接、条目数与深度，读写时按 1 MiB 分块复核实际大小/CRC；7Z/RAR 解压后统一校验真实路径、符号链接/Windows 重解析点/目录联接、普通文件类型、总字节、条目数与深度。超限、损坏、加密或不安全的包记录错误并回退原包。请确保系统临时盘有足够空间。
+  - **压缩包续传不再只看目标是不是合法压缩包**。会话为每个压缩包记录 `archive-ok` / `archive-unchanged` / `error`、源与目标的大小/高精度修改时间。只有 `archive-ok` 或确认无收益的 `archive-unchanged` 且源/目标元数据完全匹配才跳过；`error`（包括失败回退副本、当时缺少 7-Zip）下次必定重试；没有记录的目标（旧模式原样复制的 ZIP、旧版本遗留输出）也先重跑一次，不会被误判完成。源压缩包改变后自动重做。
+  - 会话恢复保留处理选项、压缩包来源与结果；切换「包括子文件夹/自动解压」时当前不可访问的离线来源原样保留，不再被清掉。
+- **供应链/许可**：`fetch_tools.py` 固定 7-Zip 26.06 x64 与引导程序 7zr 26.04 的版本和 SHA-256，下载校验通过后才解包；只提取 `7z.exe`、完整 `7z.dll`（含 RAR/RAR5 解码）和许可文本到 `tools/`，不执行安装程序。`7zip-License.txt` 随 exe 一起分发，详见 [LICENSE](LICENSE)。
+- 想用源码运行：`pip install -r requirements.txt` → `python scripts/fetch_tools.py`（下载 `cwebp.exe`、`gif2webp.exe`、`7z.exe`、`7z.dll`、`7zip-License.txt`）→ `python webp_gui.py`。
 - 想运行回归测试：在仓库根目录执行 `python -m unittest discover -s tests -v`（会用到 `tools/` 下的真实编码器和 Pillow）。
+- RAR 测试需要官方 WinRAR 的 `Rar.exe` 作为测试夹具生成器：设置环境变量 `WEBP_FORGE_TEST_RAR` 指向它，未设置时相关测试自动跳过；产品运行只用内置 7-Zip 解压，不依赖 WinRAR。

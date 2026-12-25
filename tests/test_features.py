@@ -3,7 +3,7 @@
 
     python -m unittest discover -s tests -v
 
-Uses the real cwebp / gif2webp / 7za binaries from tools/ (fetch them first).
+Uses the real cwebp / gif2webp / 7z (full 7z.exe + 7z.dll) binaries from tools/ (fetch them first).
 """
 import hashlib
 import io
@@ -33,8 +33,11 @@ import convert_to_webp as core  # noqa: E402
 TOOLS = os.path.join(ROOT, "tools")
 CWEBP = os.path.join(TOOLS, "cwebp.exe")
 GIF2WEBP = os.path.join(TOOLS, "gif2webp.exe")
-SEVENZIP = os.path.join(TOOLS, "7za.exe")
+SEVENZIP = os.path.join(TOOLS, "7z.exe")
+SEVENZ_DLL = os.path.join(TOOLS, "7z.dll")
 HAVE_TOOLS = os.path.isfile(CWEBP) and os.path.isfile(GIF2WEBP)
+HAVE_7ZIP = os.path.isfile(SEVENZIP) and os.path.isfile(SEVENZ_DLL)
+RAR_EXE = os.environ.get("WEBP_FORGE_TEST_RAR", "")
 
 
 def make_temp_dir(prefix):
@@ -354,6 +357,219 @@ class ArchivePipelineTests(unittest.TestCase):
         self.assertEqual(rec["status"], "archive-unchanged")
         self.assertEqual(before, sha256(src_zip))
 
+    def test_zip_declared_size_limit_rejects_archive_bomb(self):
+        src_zip = os.path.join(self.tmp, "oversize.zip")
+        self._zip_from_dir(self.src_dir, src_zip)
+        out_zip = os.path.join(self.tmp, "out", "oversize.zip")
+        rec = ap.process_archive(1, src_zip, out_zip, make_args(max_extract_bytes=1024, max_extract_ratio=0), sevenzip=SEVENZIP)
+        self.assertEqual(rec["status"], "error", rec)
+        self.assertIn("安全上限", rec["err"])
+        self.assertEqual(sha256(src_zip), sha256(out_zip), "oversize archive falls back to untouched original copy")
+        self.assertTrue(os.path.isfile(os.path.join(self.src_dir, "photo.jpg")), "source must remain intact")
+
+    def test_validate_extracted_rejects_junction_escape(self):
+        root = os.path.join(self.tmp, "extract_root")
+        outside = os.path.join(self.tmp, "outside_secret")
+        os.makedirs(root)
+        os.makedirs(outside)
+        with open(os.path.join(outside, "secret.txt"), "wb") as f:
+            f.write(b"must not be traversed")
+        link = os.path.join(root, "junction")
+        if os.name != "nt":
+            os.symlink(outside, link, target_is_directory=True)
+        else:
+            p = subprocess.run(["cmd", "/c", "mklink", "/J", link, outside], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            if p.returncode != 0:
+                self.skipTest("cannot create junction in this environment")
+        try:
+            with self.assertRaises(ap.ArchiveError) as cm:
+                ap._validate_extracted(root)
+            self.assertIn("符号链接", str(cm.exception))
+        finally:
+            try:
+                os.rmdir(link)
+            except OSError:
+                pass
+
+    def test_validate_extracted_enforces_actual_size_limit(self):
+        root = os.path.join(self.tmp, "actual_size")
+        os.makedirs(root)
+        with open(os.path.join(root, "big.bin"), "wb") as f:
+            f.write(b"x" * 4096)
+        files, total = ap._validate_extracted(root)
+        self.assertEqual((files, total), (1, 4096))
+        with self.assertRaises(ap.ArchiveError) as cm:
+            ap._validate_extracted(root, limit=1024)
+        self.assertIn("安全上限", str(cm.exception))
+
+    def test_parallel_image_encoding_uses_multiple_workers(self):
+        save_photo(os.path.join(self.src_dir, "more1.jpg"), "JPEG", size=(720, 540), seed=6)
+        save_photo(os.path.join(self.src_dir, "more2.png"), "PNG", size=(720, 540), seed=7)
+        save_photo(os.path.join(self.src_dir, "nested", "more3.png"), "PNG", size=(640, 480), seed=8)
+        src_zip = os.path.join(self.tmp, "parallel.zip")
+        self._zip_from_dir(self.src_dir, src_zip)
+        out_zip = os.path.join(self.tmp, "out", "parallel.zip")
+        orig = core.convert_one
+        lock = threading.Lock()
+        tids = set()
+        active = [0]
+        peak = [0]
+
+        def wrapped(task):
+            with lock:
+                tids.add(threading.get_ident())
+                active[0] += 1
+                peak[0] = max(peak[0], active[0])
+            time.sleep(0.12)
+            try:
+                return orig(task)
+            finally:
+                with lock:
+                    active[0] -= 1
+
+        events = []
+        with mock.patch.object(ap.core, "convert_one", side_effect=wrapped):
+            rec = ap.process_archive(1, src_zip, out_zip, make_args(), sevenzip=SEVENZIP, workers=3,
+                                     progress_cb=lambda ev: events.append((ev["stage"], ev["done"], ev["total"])))
+        self.assertEqual(rec["status"], "archive-ok", rec)
+        self.assertEqual(rec["images_total"], 4)
+        self.assertEqual(rec["images_ok"], 4)
+        self.assertGreaterEqual(len(tids), 2, "archive images should be encoded by multiple worker threads")
+        self.assertGreaterEqual(peak[0], 2)
+        done_events = [d for st, d, _t in events if st == "compress" and d > 0]
+        self.assertEqual(sorted(done_events), [1, 2, 3, 4])
+        with zipfile.ZipFile(out_zip) as zf:
+            names = set(zf.namelist())
+            for n in ("photo.webp", "more1.webp", "more2.webp", "nested/more3.webp"):
+                self.assertIn(n, names)
+
+    def test_archive_output_directory_is_pre_reserved_for_collisions(self):
+        # 归档内已有目录 a.webp/：a.jpg 的转换结果不能占用同名路径
+        save_photo(os.path.join(self.src_dir, "a.jpg"), "JPEG", size=(800, 600), seed=9)
+        os.makedirs(os.path.join(self.src_dir, "a.webp"), exist_ok=True)
+        with open(os.path.join(self.src_dir, "a.webp", "inside.txt"), "wb") as f:
+            f.write(b"existing directory content")
+        src_zip = os.path.join(self.tmp, "dir_collision.zip")
+        self._zip_from_dir(self.src_dir, src_zip)
+        out_zip = os.path.join(self.tmp, "out", "dir_collision.zip")
+        rec = ap.process_archive(1, src_zip, out_zip, make_args(), sevenzip=SEVENZIP)
+        self.assertEqual(rec["status"], "archive-ok", rec)
+        self.assertEqual(rec["images_ok"], 2)
+        self.assertEqual(rec["errors"], [])
+        with zipfile.ZipFile(out_zip) as zf:
+            names = set(zf.namelist())
+            self.assertIn("a (2).webp", names)
+            self.assertIn("photo.webp", names)
+            self.assertEqual(zf.read("a.webp/inside.txt"), b"existing directory content")
+            with Image.open(io.BytesIO(zf.read("a (2).webp"))) as im:
+                self.assertEqual(im.format, "WEBP")
+
+    @unittest.skipUnless(HAVE_7ZIP, "full tools/7z.exe + 7z.dll not fetched")
+    def test_7z_extract_size_limit_falls_back_to_original(self):
+        src_7z = os.path.join(self.tmp, "size_limit.7z")
+        p = subprocess.run([SEVENZIP, "a", "-t7z", "-mx=1", "-y", "-bso0", "-bsp0", src_7z, "."], cwd=self.src_dir,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=ap.NO_WINDOW)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        out_7z = os.path.join(self.tmp, "out", "size_limit.7z")
+        rec = ap.process_archive(1, src_7z, out_7z, make_args(max_extract_bytes=2048, max_extract_ratio=0), sevenzip=SEVENZIP)
+        self.assertEqual(rec["status"], "error", rec)
+        self.assertIn("安全上限", rec["err"])
+        self.assertEqual(sha256(src_7z), sha256(out_7z))
+
+    @unittest.skipUnless(HAVE_7ZIP, "full tools/7z.exe + 7z.dll not fetched")
+    def test_7zip_tool_cancel_and_pause_kill_promptly(self):
+        work = os.path.join(self.tmp, "tool_speed")
+        os.makedirs(work)
+        big = os.path.join(work, "random.bin")
+        with open(big, "wb") as f:
+            f.write(os.urandom(24 * 1024 * 1024))
+        for mode, ev in (("cancel", threading.Event()), ("pause", threading.Event())):
+            arc = os.path.join(work, mode + ".7z")
+            timer = threading.Timer(0.20, ev.set)
+            t0 = time.monotonic()
+            timer.start()
+            try:
+                res = ap._run_tool([SEVENZIP, "a", "-t7z", "-mx=9", "-mmt=1", "-y", "-bso0", "-bsp0", arc, big],
+                                   cancel_event=ev if mode == "cancel" else None, pause_event=ev if mode == "pause" else None)
+            finally:
+                timer.cancel()
+            elapsed = time.monotonic() - t0
+            expected_status = "cancelled" if mode == "cancel" else "paused"
+            self.assertEqual(res.status, expected_status, f"{mode} should interrupt running 7z: {res.status}")
+            self.assertLess(elapsed, 2.0, f"{mode} took too long: {elapsed:.2f}s")
+            self.assertIsNotNone(res.returncode, "process should have been terminated/reaped")
+            try:
+                os.remove(arc)
+            except OSError:
+                pass
+
+    @unittest.skipUnless(HAVE_7ZIP and RAR_EXE and os.path.isfile(RAR_EXE), "set WEBP_FORGE_TEST_RAR to Rar.exe to run RAR creation tests")
+    def test_rar5_extracts_compresses_images_and_repackages_as_zip(self):
+        save_photo(os.path.join(self.src_dir, "nested", "pic.png"), "PNG", size=(640, 480), seed=4)
+        with open(os.path.join(self.src_dir, "readme.txt"), "wb") as f:
+            f.write(b"RAR notes kept verbatim")
+        Image.new("RGB", (1, 1), (12, 34, 56)).save(os.path.join(self.src_dir, "tiny_fallback.bmp"), "BMP")
+        src_rar = os.path.join(self.tmp, "album.rar")
+        p = subprocess.run([RAR_EXE, "a", "-ma5", "-m3", "-r", "-idq", src_rar, "*"], cwd=self.src_dir,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.assertEqual(p.returncode, 0, p.stdout)
+        before = sha256(src_rar)
+        out_zip = os.path.join(self.tmp, "out", "album.zip")
+        events = []
+        rec = ap.process_archive(1, src_rar, out_zip, make_args(), sevenzip=SEVENZIP, workers=3, progress_cb=events.append)
+        self.assertEqual(rec["status"], "archive-ok", rec)
+        self.assertEqual(rec["ext"], ".rar")
+        self.assertEqual(rec["output_ext"], ".zip")
+        self.assertEqual(rec["images_total"], 3)
+        self.assertEqual(rec["images_ok"], 2)
+        self.assertEqual(rec["images_kept"], 1)
+        self.assertEqual(rec["errors"], [])
+        self.assertTrue(zipfile.is_zipfile(out_zip), "RAR output must be a real ZIP")
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "out", "album.rar")), "no RAR fallback on success")
+        self.assertEqual(before, sha256(src_rar), "original RAR must never be modified")
+        with zipfile.ZipFile(out_zip) as zf:
+            names = set(zf.namelist())
+            for n in ("photo.webp", "nested/pic.webp", "readme.txt", "tiny_fallback.bmp"):
+                self.assertIn(n, names)
+            self.assertNotIn("photo.jpg", names)
+            self.assertEqual(zf.read("readme.txt"), b"RAR notes kept verbatim")
+            with open(os.path.join(self.src_dir, "tiny_fallback.bmp"), "rb") as f:
+                self.assertEqual(zf.read("tiny_fallback.bmp"), f.read(), "non-shrinking BMP stays byte-identical")
+            for n in ("photo.webp", "nested/pic.webp"):
+                with Image.open(io.BytesIO(zf.read(n))) as im:
+                    self.assertEqual(im.format, "WEBP")
+        self.assertTrue(any(st == "pack" for st in (e["stage"] for e in events)), "RAR was repacked after compressing images")
+
+    @unittest.skipUnless(HAVE_7ZIP and RAR_EXE and os.path.isfile(RAR_EXE), "set WEBP_FORGE_TEST_RAR to Rar.exe to run RAR creation tests")
+    def test_rar_no_shrink_still_produces_zip_and_error_fallback_keeps_rar_extension(self):
+        tiny_dir = os.path.join(self.tmp, "rar_tiny_only")
+        os.makedirs(tiny_dir)
+        Image.new("RGB", (1, 1), (12, 34, 56)).save(os.path.join(tiny_dir, "tiny.bmp"), "BMP")
+        src_rar = os.path.join(self.tmp, "tiny_only.rar")
+        p = subprocess.run([RAR_EXE, "a", "-ma5", "-m0", "-idq", src_rar, "*"], cwd=tiny_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.assertEqual(p.returncode, 0, p.stdout)
+        out_zip = os.path.join(self.tmp, "out", "tiny_only.zip")
+        rec = ap.process_archive(1, src_rar, out_zip, make_args(), sevenzip=SEVENZIP)
+        self.assertEqual(rec["status"], "archive-ok", rec)
+        self.assertEqual(rec["images_ok"], 0)
+        self.assertTrue(zipfile.is_zipfile(out_zip))
+        with zipfile.ZipFile(out_zip) as zf:
+            self.assertEqual(set(zf.namelist()), {"tiny.bmp"})
+        # 体量上限触发错误：不能把 RAR 字节改名成 .zip，回退副本必须保留 .rar
+        out_zip2 = os.path.join(self.tmp, "out2", "tiny_only.zip")
+        rec2 = ap.process_archive(1, src_rar, out_zip2, make_args(max_extract_bytes=1, max_extract_ratio=0), sevenzip=SEVENZIP)
+        self.assertEqual(rec2["status"], "error", rec2)
+        self.assertFalse(os.path.exists(out_zip2), "must not write RAR bytes to a .zip destination")
+        self.assertTrue(rec2["dst"].lower().endswith(".rar"), rec2)
+        self.assertEqual(sha256(src_rar), sha256(rec2["dst"]))
+        # 缺少工具时同样回退原 RAR，不伪装成 ZIP
+        out_zip3 = os.path.join(self.tmp, "out3", "tiny_only.zip")
+        rec3 = ap.process_archive(1, src_rar, out_zip3, make_args(), sevenzip=None)
+        self.assertEqual(rec3["status"], "error")
+        self.assertIn("7z.exe", rec3["err"])
+        self.assertTrue(rec3["dst"].lower().endswith(".rar"))
+        self.assertEqual(sha256(src_rar), sha256(rec3["dst"]))
+
     def test_is_valid_archive(self):
         good = os.path.join(self.tmp, "album.zip")
         self._zip_from_dir(self.src_dir, good)
@@ -364,7 +580,7 @@ class ArchivePipelineTests(unittest.TestCase):
             f.write(b"not a zip")
         self.assertFalse(ap.is_valid_archive(junk))
 
-    @unittest.skipUnless(os.path.isfile(SEVENZIP), "tools/7za.exe not fetched")
+    @unittest.skipUnless(os.path.isfile(SEVENZIP), "tools/7z.exe not fetched")
     def test_7z_roundtrip(self):
         save_photo(os.path.join(self.src_dir, "nested", "pic.png"), "PNG", size=(640, 480), seed=4)
         with open(os.path.join(self.src_dir, "readme.txt"), "wb") as f:
@@ -403,8 +619,35 @@ class ArchivePipelineTests(unittest.TestCase):
         out = os.path.join(self.tmp, "out", "something.7z")
         rec = ap.process_archive(1, fake, out, make_args(), sevenzip=None)
         self.assertEqual(rec["status"], "error")
-        self.assertIn("7za.exe", rec["err"])
+        self.assertIn("7z.exe", rec["err"])
         self.assertEqual(sha256(fake), sha256(out))
+
+
+class ToolchainPinTests(unittest.TestCase):
+    def _module(self):
+        import importlib.util
+        path = os.path.join(ROOT, "scripts", "fetch_tools.py")
+        spec = importlib.util.spec_from_file_location("webp_forge_fetch_tools", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_7zip_versions_and_hashes_are_pinned(self):
+        m = self._module()
+        self.assertEqual(m.SEVENZIP_VERSION, "26.06")
+        self.assertEqual(m.SEVENZIP_SHA256, "9b697f65ecc2d9b0152f5ee96d72dde522a7827690349d9307935dacf40f42ec")
+        self.assertEqual(m.SEVENZIP_BOOTSTRAP_SHA256, "256feca8e274e5da655e2a284fabafd9f554365eb164862089dacd4e8276d282")
+        self.assertEqual(m.SEVENZIP_FILES, ("7z.exe", "7z.dll"))
+        self.assertTrue(m.SEVENZIP_URL.endswith("/7z2606-x64.exe"))
+
+    @unittest.skipUnless(HAVE_7ZIP, "full tools/7z.exe + 7z.dll not fetched")
+    def test_installed_7zip_is_2606_with_full_rar_codecs(self):
+        p = subprocess.run([SEVENZIP, "i"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=ap.NO_WINDOW)
+        out = p.stdout.decode("utf-8", "replace")
+        self.assertIn("7-Zip 26.06 (x64)", out)
+        self.assertIn("Rar5", out)
+        self.assertIn("Rar", out)
+        self.assertGreater(os.path.getsize(SEVENZ_DLL), 1_500_000, "must be the full 7z.dll, not a reduced codec build")
 
 
 class TaskPlannerTests(unittest.TestCase):
@@ -431,12 +674,12 @@ class TaskPlannerTests(unittest.TestCase):
         os.makedirs(os.path.join(self.src, "emptydir"))
         self.dest = os.path.join(self.tmp, "out")
 
-    def _plan(self, recursive=True, preserve=True, archives=False, sources=None):
+    def _plan(self, recursive=True, preserve=True, archives=False, sources=None, dest=None):
         app = object.__new__(self.gui.App)
         app.sources = sources if sources is not None else [
             {"path": self.src, "kind": "folder", "n_files": 5, "copy_files": 3, "archive_files": 2, "bytes": 1}]
         args = SimpleNamespace(include_subfolders=recursive, preserve_structure=preserve, process_archives=archives)
-        return self.gui.App.build_tasks(app, args, self.dest)
+        return self.gui.App.build_tasks(app, args, dest if dest is not None else self.dest)
 
     @staticmethod
     def _rel(paths, base):
@@ -506,6 +749,61 @@ class TaskPlannerTests(unittest.TestCase):
         self.assertEqual(len(fallbacks), 4)
         self.assertEqual(arcs, [])
 
+    def test_output_root_overlapping_source_parent_is_rejected_before_writing(self):
+        # P0-1：source=tmp/Photos，dest=tmp 时 preserve_tree 的输出根 tmp/Photos 正好等于源目录
+        before_src = sorted(os.listdir(self.src))
+        with self.assertRaises(self.gui.OutputLayoutError) as cm:
+            self._plan(recursive=True, preserve=True, dest=self.tmp)
+        self.assertIn("重叠", str(cm.exception))
+        self.assertEqual(sorted(os.listdir(self.src)), before_src, "source folder must not receive any output")
+        # 平铺模式 dest=tmp 的输出根 tmp 包含源目录，同样拒绝
+        with self.assertRaises(self.gui.OutputLayoutError):
+            self._plan(recursive=True, preserve=False, dest=self.tmp)
+        # dest 在源内部也拒绝
+        with self.assertRaises(self.gui.OutputLayoutError):
+            self._plan(recursive=True, preserve=True, dest=os.path.join(self.src, "out_inside"))
+        self.assertFalse(os.path.exists(os.path.join(self.src, "out_inside")))
+        # 安全的兄弟输出目录允许
+        copies, tasks, fallbacks, arcs = self._plan(recursive=False, preserve=True, dest=self.dest)
+        self.assertEqual(len(tasks), 1)
+        self.assertEqual(len(copies), 2)
+
+    def test_rar_sources_are_treated_as_archives_and_output_zip_paths(self):
+        rar_root = os.path.join(self.tmp, "RarSet")
+        for rel in ("pack.rar", "pack.zip", "sub/inner.RAR"):
+            p = os.path.join(rar_root, *rel.split("/"))
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "wb") as f:
+                f.write(b"rar-placeholder")
+        srcs = [{"path": rar_root, "kind": "folder", "n_files": 0, "copy_files": 0, "archive_files": 3, "bytes": 1}]
+        copies, tasks, fallbacks, arcs = self._plan(recursive=True, preserve=True, archives=True, sources=srcs)
+        out_base = os.path.join(self.dest, "RarSet")
+        # pack.rar → pack.zip；与原有 pack.zip 冲突 → 自动编号；嵌套大写 .RAR 也转 .zip
+        self.assertEqual(self._rel([a[2] for a in arcs], out_base), ["pack (2).zip", "pack.zip", "sub/inner.zip"])
+        self.assertEqual(copies, [])
+        self.assertEqual(tasks, [])
+        # 关闭递归只处理顶层 .rar
+        _c, _t, _f, arcs = self._plan(recursive=False, preserve=True, archives=True, sources=srcs)
+        top_rar = [a for a in arcs if a[1].lower().endswith(".rar")]
+        self.assertEqual([os.path.basename(a[1]) for a in top_rar], ["pack.rar"])
+        self.assertEqual([os.path.basename(a[2]) for a in top_rar], ["pack.zip"])
+        self.assertFalse(any("inner" in a[1].lower() for a in arcs))
+        # 平铺时 RAR 产物同样直接位于 dest 且扩展名 .zip
+        _c, _t, _f, arcs = self._plan(recursive=True, preserve=False, archives=True, sources=srcs)
+        self.assertTrue(all(os.path.dirname(a[2]) == self.dest for a in arcs))
+        self.assertTrue(all(a[2].lower().endswith(".zip") for a in arcs))
+
+    def test_standalone_rar_archive_task_outputs_zip(self):
+        # 用真实存在的路径名替换为 .rar 只测试纯规划命名
+        rar_path = os.path.join(self.tmp, "MyPack.RAR")
+        with open(rar_path, "wb") as f:
+            f.write(b"Rar!\x1a\x07\x01\x00")
+        srcs = [{"path": rar_path, "kind": "archive", "n_files": 0, "copy_files": 0, "archive_files": 1, "bytes": 8}]
+        copies, tasks, fallbacks, arcs = self._plan(archives=True, sources=srcs)
+        self.assertEqual(copies, [])
+        self.assertEqual(tasks, [])
+        self.assertEqual(arcs, [(1, rar_path, os.path.join(self.dest, "MyPack.zip"))])
+
 
 class DragDropFileClassificationTests(unittest.TestCase):
     @classmethod
@@ -531,6 +829,14 @@ class DragDropFileClassificationTests(unittest.TestCase):
         off = self.gui.App._classify_source(self._app(archives=False), z)
         self.assertEqual(off["kind"], "file")
         self.assertEqual(off["copy_files"], 1)
+        r = os.path.join(tmp, "b.RaR")
+        open(r, "wb").close()
+        on_r = self.gui.App._classify_source(self._app(archives=True), r)
+        self.assertEqual(on_r["kind"], "archive")
+        self.assertEqual(on_r["archive_files"], 1)
+        off_r = self.gui.App._classify_source(self._app(archives=False), r)
+        self.assertEqual(off_r["kind"], "file")
+        self.assertEqual(off_r["copy_files"], 1)
 
     def test_scan_folder_respects_recursive_flag(self):
         tmp = make_temp_dir("wpf_scan_")

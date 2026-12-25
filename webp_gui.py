@@ -28,6 +28,9 @@
           新增独立的「暂停/继续」「取消压缩」按钮。暂停为协作式：不派发新任务，等待在途
           文件/图片安全收尾后停住，已完成结果全部保留，可随时继续或取消；取消后在下次开始
           时按既有断点续传机制继续。
+  v1.9.0: 修复代码审查问题（输出根重叠保护、压缩包续传结果分类、7-Zip 26.06 哈希校验、
+          解压路径/体量防护、压缩包操作可取消/暂停、包内并行压缩、离线来源保留、目录占位、
+          RAR 转 ZIP 统计与文档/许可）；新增 RAR/RAR5 自动解压→压缩图片→重新打包为 ZIP。
 性能策略：并行进程数可在界面调整（1..CPU 逻辑线程，默认 CPU线程-2，上限 16）；
         所有编码子进程以“低于正常”优先级运行（BELOW_NORMAL_PRIORITY_CLASS），
         空闲时可吃满 CPU，有前台程序时自动让路，不会把整机拖死。
@@ -116,6 +119,57 @@ def fmt_secs(s):
     if s < 3600:
         return f"{s // 60}分{s % 60}秒"
     return f"{s // 3600}时{(s % 3600) // 60}分"
+
+
+class OutputLayoutError(ValueError):
+    """输出目录布局会写回/覆盖源文件夹时抛出。"""
+
+
+def planned_folder_outputs(dest, sources, preserve_tree=True):
+    """返回 [(源文件夹绝对路径, 实际输出根绝对路径)]；命名去重规则与 build_tasks 完全一致。"""
+    result = []
+    used_dirs = set()
+    dest_abs = os.path.abspath(dest)
+    for s in sources:
+        if s.get("kind") != "folder":
+            continue
+        root = os.path.abspath(s["path"])
+        if not preserve_tree:
+            result.append((root, dest_abs))
+            continue
+        base = os.path.basename(root.rstrip("\\/")) or "root"
+        name = base
+        k = 2
+        while os.path.normcase(name) in used_dirs:
+            name = f"{base} ({k})"
+            k += 1
+        used_dirs.add(os.path.normcase(name))
+        result.append((root, os.path.abspath(os.path.join(dest_abs, name))))
+    return result
+
+
+def check_output_overlap(dest, sources, preserve_tree=True):
+    """保护原文件：任何文件夹源的输出根不得等于/位于/包含任一文件夹源。
+
+    同时覆盖平铺模式（输出根=dest）与保留目录结构（输出根=dest/<源文件夹名> 或去重后的名称），
+    例如 source=D:\\pics、dest=D:\\ 时输出根正好等于源目录，会在写文件前直接拒绝。
+    """
+    pairs = planned_folder_outputs(dest, sources, preserve_tree)
+    for src_root, out_root in pairs:
+        p = os.path.normcase(os.path.normpath(out_root))
+        for other_root, _unused in pairs:
+            f = os.path.normcase(os.path.normpath(other_root))
+            try:
+                common = os.path.commonpath([p, f])
+            except ValueError:
+                continue  # 不同盘符不可能重叠
+            if common == p or common == f:
+                action = "平铺输出目录" if not preserve_tree else "按原目录结构生成的输出根"
+                raise OutputLayoutError(
+                    f"{action}与源文件夹重叠，为保护原文件已拒绝：\n"
+                    f"输出根：{out_root}\n源文件夹：{other_root}\n\n"
+                    "请把输出目录选在源文件夹之外；保留目录结构时，输出目录的父级也不能是源文件夹所在目录。")
+    return pairs
 
 
 _TEMP_RE = re.compile(
@@ -488,7 +542,7 @@ class App(ctk.CTk, _DND_MIXIN):
         self.chk_preserve = ctk.CTkCheckBox(opts, text="保留目录结构", variable=self.preserve_tree_var,
                                             command=self._on_output_options_change, **chk_style)
         self.chk_preserve.grid(row=0, column=1, sticky="w", padx=(0, 28))
-        self.chk_archives = ctk.CTkCheckBox(opts, text="自动解压压缩包并重新打包（ZIP / 7Z）", variable=self.archive_mode_var,
+        self.chk_archives = ctk.CTkCheckBox(opts, text="自动解压压缩包并重新打包（ZIP / 7Z；RAR→ZIP）", variable=self.archive_mode_var,
                                             command=self._on_scan_options_change, **chk_style)
         self.chk_archives.grid(row=0, column=2, sticky="w")
         ctk.CTkLabel(opts, textvariable=self._options_hint_var, font=f_small, text_color=SUB, anchor="w",
@@ -565,7 +619,7 @@ class App(ctk.CTk, _DND_MIXIN):
         opt = self._current_options()
         scan = "文件夹：连同各级子文件夹一起处理" if opt["include_subfolders"] else "文件夹：只处理所选文件夹最顶层"
         out = "输出：保留原目录结构" if opt["preserve_tree"] else "输出：全部平铺到输出文件夹（重名自动加序号）"
-        arc = ("压缩包：解压 → 压缩图片 → 重新打包（只输出新压缩包，原包不动）" if opt["archive_mode"]
+        arc = ("压缩包：ZIP/7Z 同格式重打包；RAR/RAR5 解压压缩图片后转打包为 ZIP（只输出新包，原包不动）" if opt["archive_mode"]
                else "压缩包：不自动解压，按普通文件原样复制")
         self._options_hint_var.set(f"{scan}  ·  {out}  ·  {arc}")
 
@@ -580,14 +634,27 @@ class App(ctk.CTk, _DND_MIXIN):
             return
         old_count = len(self.sources)
         rebuilt = []
+        unavailable_kept = 0
         for s in self.sources:
+            p = s.get("path", "")
+            exists = os.path.isdir(p) if s.get("kind") == "folder" else os.path.isfile(p)
+            if not exists:
+                # P2-1：与上游“掉盘保留来源”一致，当前不可访问的条目原样保留（含原统计/压缩包计数）
+                rebuilt.append(dict(s))
+                unavailable_kept += 1
+                continue
             ns = self._classify_source(s["path"], keep_empty=True)
             if ns is not None:
                 rebuilt.append(ns)
         self.sources = rebuilt
         self._source_keys = {os.path.normcase(s["path"]) for s in self.sources}
         dropped = old_count - len(self.sources)
-        self._append_log("已按新选项重新扫描列表" + (f"（{dropped} 项已不存在，已移除）" if dropped else ""))
+        msg = "已按新选项重新扫描可用来源"
+        if unavailable_kept:
+            msg += f"（{unavailable_kept} 项当前不可访问，已原样保留）"
+        if dropped:
+            msg += f"（{dropped} 项已移除）"
+        self._append_log(msg)
         self._refresh_list()
         if getattr(self, "_ui_ready", False):
             self._save_session()
@@ -777,7 +844,9 @@ class App(ctk.CTk, _DND_MIXIN):
                 meta += f' · {s["copy_files"]} 个原样复制 · {human_size(s["bytes"])}'
             elif s["kind"] == "archive":
                 badge, bgc, fgc = "压缩包", "#F1EAFE", "#6035A6"
-                meta = f'自动解压 → 压缩包内图片 → 重新打包（输出 {os.path.splitext(s["path"])[1].lower()}） · {human_size(s["bytes"])}'
+                _out_ext = archives.archive_output_ext(os.path.splitext(s["path"])[1]) or os.path.splitext(s["path"])[1].lower()
+                _how = "解压 → 压缩图片 → 重新打包为 ZIP" if os.path.splitext(s["path"])[1].lower() == ".rar" else "解压 → 压缩图片 → 同格式重新打包"
+                meta = f'{_how}（输出 {_out_ext}） · {human_size(s["bytes"])}'
             elif s["n_files"]:
                 badge, bgc, fgc = "文件", "#E3F5EF", "#0B6B5B"
                 meta = f'1 个待压缩文件 · {human_size(s["bytes"])}'
@@ -993,6 +1062,8 @@ class App(ctk.CTk, _DND_MIXIN):
         include_sub = getattr(args, "include_subfolders", True)
         preserve = getattr(args, "preserve_structure", True)
         auto_arc = getattr(args, "process_archives", False)
+        # P0-1：在生成任何任务前统一校验输出根与源目录不重叠（也供 _on_primary 预先拦截）
+        root_map = {os.path.normcase(src_root): out_root for src_root, out_root in check_output_overlap(dest, self.sources, preserve)}
 
         def unique_dst(dst, used):
             if os.path.normcase(dst) not in used:
@@ -1007,22 +1078,11 @@ class App(ctk.CTk, _DND_MIXIN):
                     return cand
                 k += 1
 
-        used_dirs = set()
         used_paths = set()
         for s in self.sources:
             if s["kind"] == "folder":
                 root = os.path.abspath(s["path"])
-                if preserve:
-                    base = os.path.basename(root.rstrip("\\/")) or "root"
-                    name = base
-                    k = 2
-                    while os.path.normcase(name) in used_dirs:
-                        name = f"{base} ({k})"
-                        k += 1
-                    used_dirs.add(os.path.normcase(name))
-                    out_base = os.path.join(dest, name)
-                else:
-                    out_base = dest
+                out_base = root_map[os.path.normcase(root)]
                 entries = []
                 if include_sub:
                     for dp, dn, fns in os.walk(root):
@@ -1047,7 +1107,8 @@ class App(ctk.CTk, _DND_MIXIN):
                         continue
                     rel_out = rel if preserve else os.path.basename(rel)
                     if auto_arc and ext in archives.ARCHIVE_EXTS:
-                        dst = unique_dst(os.path.join(out_base, rel_out), used_paths)
+                        out_rel = os.path.splitext(rel_out)[0] + archives.archive_output_ext(ext)
+                        dst = unique_dst(os.path.join(out_base, out_rel), used_paths)
                         a_idx += 1
                         archive_tasks.append((a_idx, full, dst))
                     else:
@@ -1068,7 +1129,8 @@ class App(ctk.CTk, _DND_MIXIN):
                         tasks.append((t_idx, full, dst, args))
             else:
                 if s["kind"] == "archive" or s.get("archive_files", 0):
-                    dst = unique_dst(os.path.join(dest, os.path.basename(s["path"])), used_paths)
+                    out_ext = archives.archive_output_ext(os.path.splitext(s["path"])[1]) or os.path.splitext(s["path"])[1]
+                    dst = unique_dst(os.path.join(dest, os.path.splitext(os.path.basename(s["path"]))[0] + out_ext), used_paths)
                     a_idx += 1
                     archive_tasks.append((a_idx, s["path"], dst))
                 elif s["n_files"]:
@@ -1307,6 +1369,15 @@ class App(ctk.CTk, _DND_MIXIN):
                 self._append_log(f"错误：输出位置所在磁盘 {root} 不存在或未连接")
                 messagebox.showerror("输出文件夹不可用", msg)
                 return
+        # P0-1：在创建输出目录/写任何文件之前校验输出根不会等于、落入或包含任一源文件夹
+        try:
+            check_output_overlap(dest, self.sources, bool(self.preserve_tree_var.get()))
+        except OutputLayoutError as e:
+            self.status_var.set("未开始：输出目录会写回源文件夹，已拒绝")
+            self.detail_var.set("")
+            self._append_log("错误：" + str(e).replace("\n", " "))
+            messagebox.showerror("输出文件夹不可用", str(e))
+            return
         try:
             os.makedirs(dest, exist_ok=True)
         except OSError as e:
@@ -1318,10 +1389,6 @@ class App(ctk.CTk, _DND_MIXIN):
         if not os.path.isdir(dest):
             messagebox.showerror("输出文件夹不可用", "目标不是文件夹。")
             return
-        for s in self.sources:
-            if s["kind"] == "folder" and self._is_under(dest, s["path"]):
-                messagebox.showerror("输出文件夹不可用", "输出文件夹不能是所选文件夹，也不能位于所选文件夹内部。\n请选择其他位置，避免输出结果被再次扫描或覆盖原文件。")
-                return
         cwebp = find_tool("cwebp.exe")
         if not cwebp:
             messagebox.showerror("缺少组件", "找不到 cwebp.exe（应位于程序目录的 tools 文件夹）。")
@@ -1354,7 +1421,9 @@ class App(ctk.CTk, _DND_MIXIN):
             include_subfolders=self._run_options["include_subfolders"],
             preserve_structure=self._run_options["preserve_tree"],
             process_archives=self._run_options["archive_mode"],
-            sevenzip=find_tool("7za.exe"),
+            sevenzip=find_tool("7z.exe"),
+            max_extract_bytes=archives.DEFAULT_MAX_EXTRACT_BYTES,
+            max_extract_ratio=archives.DEFAULT_MAX_EXTRACT_RATIO,
         )
         threading.Thread(target=self._worker, args=(args, dest, self.workers), daemon=True).start()
 
@@ -1403,9 +1472,13 @@ class App(ctk.CTk, _DND_MIXIN):
             self.after(0, self._finish, {"fatal": str(e)})
             return
 
-        job_data = {"dest": norm_key(dest),
-                    "source_paths": [norm_key(s["path"]) for s in getattr(self, "_run_sources", self.sources)],
-                    "skipped_larger": {}}
+        run_paths = [norm_key(s["path"]) for s in getattr(self, "_run_sources", self.sources)]
+        prev_job = self._job if isinstance(getattr(self, "_job", None), dict) else {}
+        same_job = prev_job.get("dest") == norm_key(dest) and prev_job.get("source_paths") == run_paths
+        archive_results = dict(prev_job.get("archive_results") or {}) if same_job else {}
+        job_data = {"dest": norm_key(dest), "source_paths": run_paths,
+                    "skipped_larger": dict(prev_job.get("skipped_larger") or {}) if same_job else {},
+                    "archive_results": archive_results}
         self._job = job_data
 
         # ---------- 断点续传：并行核对已完成输出（.webp 或未变小原图副本） ----------
@@ -1421,13 +1494,20 @@ class App(ctk.CTk, _DND_MIXIN):
         for t in archive_tasks:
             _, src_f, dst_f = t
             try:
-                # 已重新打包且比原包小的新压缩包，或上次回退复制过来的原压缩包，都可直接续传
-                if (os.path.isfile(dst_f) and os.path.getsize(dst_f) > 0
-                        and os.path.getmtime(dst_f) >= os.path.getmtime(src_f) - 1
-                        and archives.is_valid_archive(dst_f)):
-                    done_archives += 1
-                    continue
-            except OSError:
+                # P0-2：只信任本程序写入的明确成功结果；缺记录/旧模式遗留/失败回退/源已变化一律重跑
+                old = archive_results.get(norm_key(dst_f))
+                if not isinstance(old, dict) or old.get("schema") != archives.ARCHIVE_STATE_VERSION:
+                    old = None
+                if old is not None and old.get("status") in ("archive-ok", "archive-unchanged"):
+                    ss = os.stat(src_f)
+                    ds = os.stat(dst_f)
+                    if (old.get("src_size") == ss.st_size and old.get("src_mtime_ns") == ss.st_mtime_ns
+                            and old.get("dst_size") == ds.st_size and old.get("dst_mtime_ns") == ds.st_mtime_ns
+                            and ds.st_mtime >= ss.st_mtime - 1
+                            and archives.is_valid_archive(dst_f)):
+                        done_archives += 1
+                        continue
+            except (OSError, ValueError, TypeError):
                 pass
             rem_archives.append(t)
         archive_tasks = rem_archives
@@ -1729,12 +1809,47 @@ class App(ctk.CTk, _DND_MIXIN):
                 if st == "archive-cancelled":
                     cancelled = True
                     break
+                # P0-2：记录可验证的结果；只有 archive-ok / archive-unchanged 允许下次续传跳过
+                try:
+                    old_rec = archive_results.get(norm_key(dst_f))
+                    out_path = rec.get("dst") or dst_f
+                    ss = os.stat(src_f)
+                    try:
+                        ds = os.stat(out_path)
+                        dst_size, dst_mtime_ns = ds.st_size, ds.st_mtime_ns
+                    except OSError:
+                        dst_size, dst_mtime_ns = 0, 0
+                    # 旧记录若是一次失败回退生成的 .rar 副本，而本次已成功转换为 ZIP，则清掉旧回退副本
+                    if (st == "archive-ok" and isinstance(old_rec, dict) and old_rec.get("status") == "error"):
+                        stale = old_rec.get("dst")
+                        if (stale and norm_key(stale) != norm_key(dst_f)
+                                and stale.lower().endswith(".rar")
+                                and norm_key(os.path.dirname(stale)) == norm_key(os.path.dirname(dst_f))):
+                            try:
+                                os.remove(stale)
+                            except OSError:
+                                pass
+                    archive_results[norm_key(dst_f)] = {
+                        "schema": archives.ARCHIVE_STATE_VERSION, "status": st,
+                        "src": src_f, "dst": out_path, "src_size": ss.st_size, "src_mtime_ns": ss.st_mtime_ns,
+                        "dst_size": dst_size, "dst_mtime_ns": dst_mtime_ns,
+                        "output_ext": rec.get("output_ext", ""), "mode": rec.get("mode", ""),
+                        "err": (rec.get("err") or "")[:240],
+                    }
+                except OSError:
+                    archive_results.pop(norm_key(dst_f), None)
                 if st == "archive-ok":
                     arch_ok += 1
                     out_bytes += rec.get("out_bytes", 0)
-                    self.after(0, lambda r=rec: self._append_log(
-                        f"压缩包已重新打包：{os.path.basename(r['src'])}（{human_size(r['src_bytes'])} → {human_size(r['out_bytes'])}，"
-                        f"包内压缩图片 {r.get('images_ok', 0)} 张，保留原图 {r.get('images_kept', 0)} 张）"))
+                    if rec.get("ext") == ".rar":
+                        self.after(0, lambda r=rec: self._append_log(
+                            f"RAR 已解压、压缩图片并重新打包为 ZIP：{os.path.basename(r['src'])} → {os.path.basename(r['dst'])}"
+                            f"（{human_size(r['src_bytes'])} → {human_size(r['out_bytes'])}，包内压缩图片 {r.get('images_ok', 0)} 张，"
+                            f"保留原图 {r.get('images_kept', 0)} 张）"))
+                    else:
+                        self.after(0, lambda r=rec: self._append_log(
+                            f"压缩包已重新打包：{os.path.basename(r['src'])}（{human_size(r['src_bytes'])} → {human_size(r['out_bytes'])}，"
+                            f"包内压缩图片 {r.get('images_ok', 0)} 张，保留原图 {r.get('images_kept', 0)} 张）"))
                 elif st == "archive-unchanged":
                     arch_same += 1
                     out_bytes += rec.get("out_bytes", 0)
@@ -1844,7 +1959,8 @@ class App(ctk.CTk, _DND_MIXIN):
             if res["err"]:
                 msg += f" · 失败 {res['err']} 个"
             self.status_var.set(msg)
-            detail = (f"{human_size(total_in)} → {human_size(total_out)}（-{pct:.1f}%）· "
+            change = f"-{pct:.1f}%" if pct >= 0 else f"+{abs(pct):.1f}%"
+            detail = (f"{human_size(total_in)} → {human_size(total_out)}（{change}）· "
                       f"用时 {fmt_secs(el)}（{(ok + copied + skip_larger + arch_done) / max(el, 0.001):.1f} 文件/s）")
             self.detail_var.set(detail)
             self._append_log(msg)

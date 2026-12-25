@@ -23,6 +23,14 @@ SOFTWARE.
 ---
 Third-party components used at runtime / when building:
   - libwebp tools (cwebp, gif2webp) — BSD-3-Clause, Copyright Google LLC
+  - 7-Zip 26.06 console tools (7z.exe, 7z.dll) — GNU LGPL-2.1-or-later,
+    Copyright (C) 1999-2026 Igor Pavlov; includes the unRAR restriction for
+    RAR/RAR5 extraction. The full upstream license text is distributed as
+    tools/7zip-License.txt, is embedded in built executables, and is written
+    by scripts/fetch_tools.py alongside the tools.
+  - tkinterdnd2 wrapper — MIT License; bundled native tkdnd/TkDND libraries —
+    George Petasis / National Centre for Scientific Research "Demokritos"
+    permissive license terms (see the notices in tkinterdnd2/tkdnd).
   - CustomTkinter — MIT License
   - Pillow — HPND License (Historical Permission Notice and Disclaimer)
   - PyInstaller bootloader — GPL-2.0 with a special exception allowing
