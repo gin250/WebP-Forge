@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""WebP 批量压缩工具（GUI） v1.8.0
+"""WebP 批量压缩工具（GUI） v1.10.0
 
 功能：添加文件夹（系统原生对话框，可多选）/ 添加文件（可多选）→ 选择输出文件夹 → 开始压缩（无预览）。
 固定压缩规则（与 convert_to_webp.py 默认值一致）：
@@ -10,8 +10,8 @@
   非支持格式（含已有 .webp 与其他任意文件）：不压缩，原样复制一份到输出目录（保持镜像结构）。
   输出不比原文件小则自动跳过压缩，并把原文件原样复制到输出目录（保留原文件名/扩展名）；
   原文件永不修改/删除。这样输出目录可直接替代源目录（压缩完成后可安全删除源目录）。
-  断点续传/进度保存：同一输出目录再次开始时会跳过已存在且完整的输出（按修改时间判断是否过期），
-            并自动清理上次中断遗留的隐藏临时文件；已变化的源文件会重新处理。
+  断点续传/进度保存：同一输出目录再次开始时会校验源/输出的 SHA-256、大小、高精度修改时间、
+            压缩参数与程序版本，全部匹配才跳过；并自动清理上次中断遗留的隐藏临时文件。
             会话与进度自动保存到 %LOCALAPPDATA%\\WebPForge\\session.json，重开程序自动恢复
             上次的来源列表、输出目录、并行数与进度统计。续传核对采用并行 stat：压缩输出（.webp）
             或“未变小而原样复制的原图”存在且完整时跳过，并在界面显示核对进度。
@@ -31,11 +31,16 @@
   v1.9.0: 修复代码审查问题（输出根重叠保护、压缩包续传结果分类、7-Zip 26.06 哈希校验、
           解压路径/体量防护、压缩包操作可取消/暂停、包内并行压缩、离线来源保留、目录占位、
           RAR 转 ZIP 统计与文档/许可）；新增 RAR/RAR5 自动解压→压缩图片→重新打包为 ZIP。
+  v1.10.0: ① 任务规划同时检查磁盘已有文件；已有输出（WebP、原图回退、普通复制、归档）不再
+            静默覆盖，自动追加 (2)、(3)…；仅会话中持有且校验通过的自有输出可复用。
+          ② 续传记录源/输出的大小、高精度 mtime 与 SHA-256，以及完整压缩参数/程序版本；
+            校验通过才跳过，任何不匹配都重新处理（旧输出保留，新结果自动改名）。
 性能策略：并行进程数可在界面调整（1..CPU 逻辑线程，默认 CPU线程-2，上限 16）；
         所有编码子进程以“低于正常”优先级运行（BELOW_NORMAL_PRIORITY_CLASS），
         空闲时可吃满 CPU，有前台程序时自动让路，不会把整机拖死。
 """
 import concurrent.futures as cf
+import hashlib
 import json
 import os
 import queue
@@ -95,6 +100,8 @@ FIXED_RULE_TEXT = "JPG q82 · PNG q85(+近无损兜底) · GIF 无损 · BMP q85
 CPU_THREADS = os.cpu_count() or 4
 DEFAULT_WORKERS = max(1, min(16, CPU_THREADS - 2))
 MAX_WORKERS = max(1, CPU_THREADS)
+APP_VERSION = "1.10.0"
+FILE_STATE_VERSION = 1   # 会话里单文件压缩/复制续传记录的格式版本
 
 
 def find_tool(name):
@@ -249,103 +256,133 @@ def job_identity(dest, sources):
     return dest_norm, paths
 
 
-def prefilter_resume(tasks, copies, fallback_map, progress_cb=None, threads=None):
-    """续传预检查（并行 stat）：返回 (rem_tasks, rem_copies, stats)。
+def file_sha256(path):
+    """流式计算文件 SHA-256（续传内容校验用）。"""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(1024 * 1024)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
 
-    stats: done_comp / done_copy / done_orig / checked / total
-    fallback_map: {normcase(dst_webp): 原图回退副本路径} —— 压缩后没变小时原图被复制到的位置。
+
+def _tool_fingerprint(path):
+    """编码器身份：大小 + SHA-256，不依赖临时解包路径或 mtime。"""
+    if not path:
+        return None
+    try:
+        return {"name": os.path.basename(path).lower(), "size": os.path.getsize(path), "sha256": file_sha256(path)}
+    except OSError:
+        return {"name": os.path.basename(str(path)).lower(), "missing": True}
+
+
+def conversion_signature(args):
+    """影响转换结果的全部参数 + 程序版本 + 编码器指纹；任一项变化都不得复用旧输出。"""
+    return {
+        "app_version": APP_VERSION, "kind": "compress",
+        "jpg_quality": int(getattr(args, "jpg_quality", 82)), "png_quality": int(getattr(args, "png_quality", 85)),
+        "effort": int(getattr(args, "effort", 6)), "no_sharp_yuv": bool(getattr(args, "no_sharp_yuv", False)),
+        "nl_level": int(getattr(args, "nl_level", 60)), "nl_ratio": float(getattr(args, "nl_ratio", 0.30)),
+        "gif_mode": str(getattr(args, "gif_mode", "lossless")), "gif_quality": int(getattr(args, "gif_quality", 82)),
+        "avif_quality": int(getattr(args, "avif_quality", 60)), "keep_icc": bool(getattr(args, "keep_icc", False)),
+        "keep_larger": bool(getattr(args, "keep_larger", False)),
+        "cwebp": _tool_fingerprint(getattr(args, "cwebp", None)),
+        "gif2webp": _tool_fingerprint(getattr(args, "gif2webp", None)),
+        "preserve_structure": bool(getattr(args, "preserve_structure", True)),
+        "include_subfolders": bool(getattr(args, "include_subfolders", True)),
+    }
+
+
+def copy_signature(args):
+    return {
+        "app_version": APP_VERSION, "kind": "copy",
+        "preserve_structure": bool(getattr(args, "preserve_structure", True)),
+        "include_subfolders": bool(getattr(args, "include_subfolders", True)),
+    }
+
+
+def validate_file_records(records, args, progress_cb=None, threads=None):
+    """校验会话中单文件（压缩/原图回退/原样复制）的续传记录，返回仍然有效的 {source_key: record}。
+
+    必须同时匹配：记录版本、程序版本与完整转换参数、源/输出均为普通文件、大小与 mtime_ns、
+    源/输出 SHA-256；webp 输出还须通过 WebP 头校验。任何异常/缺失/不匹配都视为未完成。
     """
+    if not isinstance(records, dict) or not records:
+        return {}
     if threads is None:
-        threads = min(16, max(4, os.cpu_count() or 4))
-    fallback_map = fallback_map or {}
-    stats = {"done_comp": 0, "done_copy": 0, "done_orig": 0, "checked": 0, "total": len(tasks) + len(copies)}
-    rem_tasks = []
-    rem_copies = []
-    if not tasks and not copies:
-        return rem_tasks, rem_copies, stats
-
-    def check_task(t):
-        _, src_f, dst_f, _ = t
-        try:
-            sd = os.stat(dst_f)
-        except OSError:
-            sd = None
-        if sd is not None:
-            try:
-                ss = os.stat(src_f)
-            except OSError:
-                return t, "todo"
-            if (stat.S_ISREG(sd.st_mode) and sd.st_size > 0
-                    and sd.st_mtime >= ss.st_mtime - 1 and core.is_webp_file(dst_f)):
-                return t, "done_comp"
-            return t, "todo"
-        # 没有 .webp：检查是否上次压缩没变小、原图已原样复制到输出目录
-        orig_f = fallback_map.get(os.path.normcase(dst_f))
-        if orig_f:
-            try:
-                so = os.stat(orig_f)
-                ss = os.stat(src_f)
-                if stat.S_ISREG(so.st_mode) and so.st_size == ss.st_size and so.st_mtime >= ss.st_mtime - 1:
-                    return t, "done_orig"
-            except OSError:
-                pass
-        return t, "todo"
-
-    def check_copy(t):
-        _, src_f, dst_f = t
-        try:
-            sd = os.stat(dst_f)
-            ss = os.stat(src_f)
-        except OSError:
-            return t, "todo"
-        if stat.S_ISREG(sd.st_mode) and sd.st_size == ss.st_size and sd.st_mtime >= ss.st_mtime - 1:
-            return t, "done_copy"
-        return t, "todo"
-
-    counter = [0]
+        threads = min(16, max(1, os.cpu_count() or 4))
+    sigs = {"compress": conversion_signature(args), "copy": copy_signature(args)}
+    items = list(records.items())
+    total = len(items)
+    valid = {}
+    checked = [0]
     last_cb = [0.0]
 
-    def tick(n):
-        counter[0] += n
-        stats["checked"] = counter[0]
+    def tick(n=1):
+        checked[0] += n
         if progress_cb:
             now = time.time()
-            if now - last_cb[0] >= 0.25 or counter[0] >= stats["total"]:
+            if checked[0] >= total or now - last_cb[0] >= 0.25:
                 last_cb[0] = now
                 try:
-                    progress_cb(counter[0], stats["total"])
-                except Exception:
+                    progress_cb(checked[0], total)
+                except Exception:  # noqa
                     pass
 
-    for fn, items, is_task in ((check_task, tasks, True), (check_copy, copies, False)):
-        if not items:
-            continue
-        chunk_size = 128
-        chunks = [items[i:i + chunk_size] for i in range(0, len(items), chunk_size)]
-        if len(items) <= 32 or threads <= 1:
-            for ch in chunks:
-                for t in ch:
-                    tt, st = fn(t)
-                    if st == "todo":
-                        (rem_tasks if is_task else rem_copies).append(tt)
-                    else:
-                        stats[st] += 1
-                tick(len(ch))
-            continue
-        with cf.ThreadPoolExecutor(max_workers=threads) as ex:
-            futs = {ex.submit(lambda ch=ch, fn=fn: [fn(t) for t in ch]): len(ch) for ch in chunks}
+    def check(item):
+        key, rec = item
+        try:
+            if not isinstance(rec, dict) or rec.get("schema") != FILE_STATE_VERSION:
+                return None
+            kind = rec.get("kind")
+            if kind in ("webp", "orig"):
+                expected = sigs["compress"]
+            elif kind == "copy":
+                expected = sigs["copy"]
+            else:
+                return None
+            if rec.get("signature") != expected:
+                return None
+            src, out = rec.get("src"), rec.get("out_path")
+            if not src or not out or norm_key(src) != key or norm_key(out) == norm_key(src) and kind == "webp":
+                return None
+            ss, so = os.stat(src), os.stat(out)
+            if not stat.S_ISREG(ss.st_mode) or not stat.S_ISREG(so.st_mode):
+                return None
+            if (rec.get("src_size") != ss.st_size or rec.get("src_mtime_ns") != ss.st_mtime_ns
+                    or rec.get("out_size") != so.st_size or rec.get("out_mtime_ns") != so.st_mtime_ns):
+                return None
+            src_hash, out_hash = file_sha256(src), file_sha256(out)
+            if rec.get("src_sha256") != src_hash or rec.get("out_sha256") != out_hash:
+                return None
+            if kind in ("orig", "copy") and out_hash != src_hash:
+                return None
+            if kind == "webp" and not core.is_webp_file(out):
+                return None
+            return key, rec
+        except (OSError, ValueError, TypeError):
+            return None
+
+    if total <= 4 or threads <= 1:
+        for item in items:
+            res = check(item)
+            if res:
+                valid[res[0]] = res[1]
+            tick()
+    else:
+        with cf.ThreadPoolExecutor(max_workers=min(threads, total)) as ex:
+            futs = [ex.submit(check, item) for item in items]
             for fut in cf.as_completed(futs):
                 try:
                     res = fut.result()
-                except Exception:
-                    res = []
-                for tt, st in res:
-                    if st == "todo":
-                        (rem_tasks if is_task else rem_copies).append(tt)
-                    else:
-                        stats[st] += 1
-                tick(futs[fut])
-    return rem_tasks, rem_copies, stats
+                except Exception:  # noqa
+                    res = None
+                if res:
+                    valid[res[0]] = res[1]
+                tick()
+    return valid
 
 
 def copy_one(task):
@@ -362,9 +399,12 @@ def copy_one(task):
             rec["out_bytes"] = rec["src_bytes"]
             rec["mode"] = "copy(same)"
             return rec
+        if os.path.lexists(dst):
+            raise FileExistsError(f"destination already exists: {dst}")
         tmp = dst + f".part.{os.getpid()}.{threading.get_ident()}"
         shutil.copy2(src, tmp)
-        os.replace(tmp, dst)
+        # os.rename 在 Windows 上目标已存在会失败，绝不静默覆盖既有输出
+        os.rename(tmp, dst)
         rec["status"] = "copied"
         rec["out_bytes"] = os.path.getsize(dst)
         rec["mode"] = "copy"
@@ -1043,7 +1083,7 @@ class App(ctk.CTk, _DND_MIXIN):
         self._save_session()
 
     # ------------------------------------------------------------- 构建任务
-    def build_tasks(self, args, dest):
+    def build_tasks(self, args, dest, verified_files=None, verified_archives=None):
         """返回 (copies, compress_tasks, fallback_map, archive_tasks)。
 
         copies: [(idx, src, dst)]；compress_tasks: [(idx, src, dst, args)]；
@@ -1051,7 +1091,13 @@ class App(ctk.CTk, _DND_MIXIN):
         archive_tasks: [(idx, src_archive, dst_archive)]（仅 process_archives=True 时）。
         选项从 args.include_subfolders / args.preserve_structure / args.process_archives 读取
         （缺省：递归、保留目录结构、不处理压缩包，保持 v1.6.2 行为）。
+
+        v1.10：每个新目标都同时检查本次已占用路径和磁盘上已有文件/目录/链接；已存在一律追加
+        (2)、(3)…，绝不覆盖。只有调用方传入的、刚通过内容摘要校验的自有输出记录
+        （verified_files / verified_archives，按源路径 norm_key 索引）才允许复用原输出路径。
         """
+        verified_files = verified_files or {}
+        verified_archives = verified_archives or {}
         copies = []
         tasks = []
         fallbacks = {}
@@ -1065,18 +1111,32 @@ class App(ctk.CTk, _DND_MIXIN):
         # P0-1：在生成任何任务前统一校验输出根与源目录不重叠（也供 _on_primary 预先拦截）
         root_map = {os.path.normcase(src_root): out_root for src_root, out_root in check_output_overlap(dest, self.sources, preserve)}
 
+        def _taken(path, used):
+            return norm_key(path) in used or os.path.lexists(path)
+
         def unique_dst(dst, used):
-            if os.path.normcase(dst) not in used:
-                used.add(os.path.normcase(dst))
+            """为新输出挑选一个既不占用内存路径、也不存在于磁盘的名字。"""
+            if not _taken(dst, used):
+                used.add(norm_key(dst))
                 return dst
             stem, ext = os.path.splitext(dst)
             k = 2
             while True:
                 cand = f"{stem} ({k}){ext}"
-                if os.path.normcase(cand) not in used:
-                    used.add(os.path.normcase(cand))
+                if not _taken(cand, used):
+                    used.add(norm_key(cand))
                     return cand
                 k += 1
+
+        def claim_owned(paths, used):
+            """复用已验证的自有输出路径（实际输出文件存在，另一候选通常不存在）；冲突则拒绝。"""
+            if not paths or any(not p for p in paths):
+                return None
+            keys = [norm_key(p) for p in paths]
+            if len(set(keys)) != len(keys) or any(k in used for k in keys):
+                return None
+            used.update(keys)
+            return list(paths)
 
         used_paths = set()
         for s in self.sources:
@@ -1108,40 +1168,82 @@ class App(ctk.CTk, _DND_MIXIN):
                     rel_out = rel if preserve else os.path.basename(rel)
                     if auto_arc and ext in archives.ARCHIVE_EXTS:
                         out_rel = os.path.splitext(rel_out)[0] + archives.archive_output_ext(ext)
-                        dst = unique_dst(os.path.join(out_base, out_rel), used_paths)
+                        dst = None
+                        vrec = verified_archives.get(norm_key(full))
+                        if isinstance(vrec, dict) and vrec.get("dst"):
+                            claimed = claim_owned([vrec.get("dst")], used_paths)
+                            if claimed:
+                                dst = claimed[0]
+                        if dst is None:
+                            dst = unique_dst(os.path.join(out_base, out_rel), used_paths)
                         a_idx += 1
                         archive_tasks.append((a_idx, full, dst))
                     else:
-                        dst = unique_dst(os.path.join(out_base, rel_out), used_paths)
-                        if dst is not None:
-                            c_idx += 1
-                            copies.append((c_idx, full, dst))
+                        dst = None
+                        vrec = verified_files.get(norm_key(full))
+                        if isinstance(vrec, dict) and vrec.get("kind") == "copy" and vrec.get("out_path"):
+                            claimed = claim_owned([vrec.get("out_path")], used_paths)
+                            if claimed:
+                                dst = claimed[0]
+                        if dst is None:
+                            dst = unique_dst(os.path.join(out_base, rel_out), used_paths)
+                        c_idx += 1
+                        copies.append((c_idx, full, dst))
                 # 第二遍：支持格式压缩为 .webp，避开已复制的同名文件；同时预留原图回退副本路径
                 for full, rel in entries:
                     ext = os.path.splitext(full)[1].lower()
                     if ext in core.SRC_EXTS:
                         rel_out = rel if preserve else os.path.basename(rel)
-                        orig_dst = unique_dst(os.path.join(out_base, rel_out), used_paths)
                         cand = os.path.join(out_base, os.path.splitext(rel_out)[0] + ".webp")
-                        dst = unique_dst(cand, used_paths)
+                        dst = orig_dst = None
+                        vrec = verified_files.get(norm_key(full))
+                        if isinstance(vrec, dict) and vrec.get("kind") in ("webp", "orig"):
+                            claimed = claim_owned([vrec.get("webp_path"), vrec.get("orig_path")], used_paths)
+                            if claimed:
+                                dst, orig_dst = claimed
+                        if dst is None or orig_dst is None:
+                            # 非已验证任务：原图回退副本名与 .webp 名都避开磁盘已有文件和其他任务占位
+                            orig_dst = unique_dst(os.path.join(out_base, rel_out), used_paths)
+                            dst = unique_dst(cand, used_paths)
                         fallbacks[os.path.normcase(dst)] = orig_dst
                         t_idx += 1
                         tasks.append((t_idx, full, dst, args))
             else:
                 if s["kind"] == "archive" or s.get("archive_files", 0):
                     out_ext = archives.archive_output_ext(os.path.splitext(s["path"])[1]) or os.path.splitext(s["path"])[1]
-                    dst = unique_dst(os.path.join(dest, os.path.splitext(os.path.basename(s["path"]))[0] + out_ext), used_paths)
+                    dst = None
+                    vrec = verified_archives.get(norm_key(s["path"]))
+                    if isinstance(vrec, dict) and vrec.get("dst"):
+                        claimed = claim_owned([vrec.get("dst")], used_paths)
+                        if claimed:
+                            dst = claimed[0]
+                    if dst is None:
+                        dst = unique_dst(os.path.join(dest, os.path.splitext(os.path.basename(s["path"]))[0] + out_ext), used_paths)
                     a_idx += 1
                     archive_tasks.append((a_idx, s["path"], dst))
                 elif s["n_files"]:
-                    orig_dst = unique_dst(os.path.join(dest, os.path.basename(s["path"])), used_paths)
                     stem = os.path.splitext(os.path.basename(s["path"]))[0]
-                    dst = unique_dst(os.path.join(dest, stem + ".webp"), used_paths)
+                    dst = orig_dst = None
+                    vrec = verified_files.get(norm_key(s["path"]))
+                    if isinstance(vrec, dict) and vrec.get("kind") in ("webp", "orig"):
+                        claimed = claim_owned([vrec.get("webp_path"), vrec.get("orig_path")], used_paths)
+                        if claimed:
+                            dst, orig_dst = claimed
+                    if dst is None or orig_dst is None:
+                        orig_dst = unique_dst(os.path.join(dest, os.path.basename(s["path"])), used_paths)
+                        dst = unique_dst(os.path.join(dest, stem + ".webp"), used_paths)
                     fallbacks[os.path.normcase(dst)] = orig_dst
                     t_idx += 1
                     tasks.append((t_idx, s["path"], dst, args))
                 else:
-                    dst = unique_dst(os.path.join(dest, os.path.basename(s["path"])), used_paths)
+                    dst = None
+                    vrec = verified_files.get(norm_key(s["path"]))
+                    if isinstance(vrec, dict) and vrec.get("kind") == "copy" and vrec.get("out_path"):
+                        claimed = claim_owned([vrec.get("out_path")], used_paths)
+                        if claimed:
+                            dst = claimed[0]
+                    if dst is None:
+                        dst = unique_dst(os.path.join(dest, os.path.basename(s["path"])), used_paths)
                     c_idx += 1
                     copies.append((c_idx, s["path"], dst))
 
@@ -1415,7 +1517,7 @@ class App(ctk.CTk, _DND_MIXIN):
         self._run_workers = self.workers
         self._run_options = self._current_options()
         args = SimpleNamespace(
-            cwebp=cwebp, gif2webp=gif2webp, dry_run=False, overwrite=True, keep_icc=False, no_sharp_yuv=False,
+            cwebp=cwebp, gif2webp=gif2webp, dry_run=False, overwrite=False, keep_icc=False, no_sharp_yuv=False,
             jpg_quality=82, png_quality=85, effort=6, nl_level=60, nl_ratio=0.30,
             gif_mode="lossless", gif_quality=82, avif_quality=60, keep_larger=False, replace=False,
             include_subfolders=self._run_options["include_subfolders"],
@@ -1466,51 +1568,78 @@ class App(ctk.CTk, _DND_MIXIN):
 
     def _worker(self, args, dest, workers):
         t_start = time.time()
+        run_paths = [norm_key(s["path"]) for s in getattr(self, "_run_sources", self.sources)]
+        prev_job = self._job if isinstance(getattr(self, "_job", None), dict) else {}
+        same_job = prev_job.get("dest") == norm_key(dest) and prev_job.get("source_paths") == run_paths
+        layout_sig = {"app_version": APP_VERSION, "preserve_structure": bool(getattr(args, "preserve_structure", True)),
+                      "include_subfolders": bool(getattr(args, "include_subfolders", True))}
+        # ---------- 断点续传：内容摘要 + 元数据 + 参数/版本校验（旧记录缺失/失效即重做） ----------
         try:
-            copies, tasks, fallbacks, archive_tasks = self.build_tasks(args, dest)
+            verified_files = validate_file_records(
+                dict(prev_job.get("file_results") or {}) if same_job else {}, args,
+                progress_cb=lambda c, t: self.after(0, self._ui_checking, c, t))
+            verified_archives = {}
+            failed_archive_fallbacks = {}
+            for old in (dict(prev_job.get("archive_results") or {}) if same_job else {}).values():
+                if isinstance(old, dict) and old.get("status") == "error" and old.get("src") and old.get("dst"):
+                    failed_archive_fallbacks[norm_key(old["src"])] = old
+                if not isinstance(old, dict) or old.get("schema") != archives.ARCHIVE_STATE_VERSION:
+                    continue
+                if old.get("status") not in ("archive-ok", "archive-unchanged") or old.get("signature") != layout_sig:
+                    continue
+                try:
+                    src_f, out_f = old["src"], old["dst"]
+                    ss, ds = os.stat(src_f), os.stat(out_f)
+                    if (old.get("src_size") == ss.st_size and old.get("src_mtime_ns") == ss.st_mtime_ns
+                            and old.get("dst_size") == ds.st_size and old.get("dst_mtime_ns") == ds.st_mtime_ns
+                            and ds.st_mtime >= ss.st_mtime - 1 and archives.is_valid_archive(out_f)):
+                        verified_archives[norm_key(src_f)] = old
+                except (OSError, ValueError, TypeError, KeyError):
+                    pass
+            copies, tasks, fallbacks, archive_tasks = self.build_tasks(args, dest, verified_files, verified_archives)
         except Exception as e:  # noqa
             self.after(0, self._finish, {"fatal": str(e)})
             return
 
-        run_paths = [norm_key(s["path"]) for s in getattr(self, "_run_sources", self.sources)]
-        prev_job = self._job if isinstance(getattr(self, "_job", None), dict) else {}
-        same_job = prev_job.get("dest") == norm_key(dest) and prev_job.get("source_paths") == run_paths
-        archive_results = dict(prev_job.get("archive_results") or {}) if same_job else {}
+        done_comp = done_copy = done_orig = done_archives = 0
+        rem_tasks, rem_copies, rem_archives = [], [], []
+        completed_file_keys = set()
+        for t in tasks:
+            key = norm_key(t[1])
+            rec = verified_files.get(key)
+            orig_dst = fallbacks.get(os.path.normcase(t[2]))
+            if (isinstance(rec, dict) and rec.get("kind") == "webp" and norm_key(t[2]) == norm_key(rec.get("out_path"))
+                    and rec.get("orig_path") == orig_dst):
+                done_comp += 1
+                completed_file_keys.add(key)
+            elif (isinstance(rec, dict) and rec.get("kind") == "orig" and norm_key(t[2]) == norm_key(rec.get("webp_path"))
+                    and orig_dst == rec.get("out_path")):
+                done_orig += 1
+                completed_file_keys.add(key)
+            else:
+                rem_tasks.append(t)
+        for t in copies:
+            key = norm_key(t[1])
+            rec = verified_files.get(key)
+            if isinstance(rec, dict) and rec.get("kind") == "copy" and norm_key(t[2]) == norm_key(rec.get("out_path")):
+                done_copy += 1
+                completed_file_keys.add(key)
+            else:
+                rem_copies.append(t)
+        for t in archive_tasks:
+            key = norm_key(t[1])
+            rec = verified_archives.get(key)
+            if isinstance(rec, dict) and norm_key(t[2]) == norm_key(rec.get("dst")):
+                done_archives += 1
+            else:
+                rem_archives.append(t)
+        tasks, copies, archive_tasks = rem_tasks, rem_copies, rem_archives
+        file_results = {k: verified_files[k] for k in completed_file_keys}
+        archive_results = {norm_key(rec["dst"]): rec for rec in verified_archives.values()}
         job_data = {"dest": norm_key(dest), "source_paths": run_paths,
                     "skipped_larger": dict(prev_job.get("skipped_larger") or {}) if same_job else {},
-                    "archive_results": archive_results}
+                    "archive_results": archive_results, "file_results": file_results, "app_version": APP_VERSION}
         self._job = job_data
-
-        # ---------- 断点续传：并行核对已完成输出（.webp 或未变小原图副本） ----------
-        rem_tasks, rem_copies, st_pf = prefilter_resume(
-            tasks, copies, fallbacks,
-            progress_cb=lambda c, t: self.after(0, self._ui_checking, c, t))
-        tasks, copies = rem_tasks, rem_copies
-        done_comp = st_pf["done_comp"]
-        done_copy = st_pf["done_copy"]
-        done_orig = st_pf["done_orig"]
-        done_archives = 0
-        rem_archives = []
-        for t in archive_tasks:
-            _, src_f, dst_f = t
-            try:
-                # P0-2：只信任本程序写入的明确成功结果；缺记录/旧模式遗留/失败回退/源已变化一律重跑
-                old = archive_results.get(norm_key(dst_f))
-                if not isinstance(old, dict) or old.get("schema") != archives.ARCHIVE_STATE_VERSION:
-                    old = None
-                if old is not None and old.get("status") in ("archive-ok", "archive-unchanged"):
-                    ss = os.stat(src_f)
-                    ds = os.stat(dst_f)
-                    if (old.get("src_size") == ss.st_size and old.get("src_mtime_ns") == ss.st_mtime_ns
-                            and old.get("dst_size") == ds.st_size and old.get("dst_mtime_ns") == ds.st_mtime_ns
-                            and ds.st_mtime >= ss.st_mtime - 1
-                            and archives.is_valid_archive(dst_f)):
-                        done_archives += 1
-                        continue
-            except (OSError, ValueError, TypeError):
-                pass
-            rem_archives.append(t)
-        archive_tasks = rem_archives
         done_existing = done_comp + done_copy + done_orig + done_archives
         pf_sec = time.time() - t_start
 
@@ -1600,6 +1729,27 @@ class App(ctk.CTk, _DND_MIXIN):
                 time.sleep(0.05)
             return self.cancel_event.is_set()
 
+        conv_sig = conversion_signature(args)
+        cp_sig = copy_signature(args)
+
+        def record_file_result(kind, src_f, out_f, **extra):
+            """写入可验证的续传记录：源/输出大小、mtime_ns、SHA-256、参数签名。失败仅导致下次重做。"""
+            try:
+                ss, so = os.stat(src_f), os.stat(out_f)
+                if not stat.S_ISREG(ss.st_mode) or not stat.S_ISREG(so.st_mode):
+                    raise OSError("not regular file")
+                data = {
+                    "schema": FILE_STATE_VERSION, "kind": kind, "src": src_f, "out_path": out_f,
+                    "src_size": ss.st_size, "src_mtime_ns": ss.st_mtime_ns, "src_sha256": file_sha256(src_f),
+                    "out_size": so.st_size, "out_mtime_ns": so.st_mtime_ns, "out_sha256": file_sha256(out_f),
+                    "signature": dict(conv_sig if kind in ("webp", "orig") else cp_sig),
+                    "app_version": APP_VERSION,
+                }
+                data.update(extra)
+                file_results[norm_key(src_f)] = data
+            except Exception:  # noqa
+                file_results.pop(norm_key(src_f), None)
+
         # ---------- 阶段 1：原样复制（非压缩格式） ----------
         if copies and not self.cancel_event.is_set():
             copy_workers = min(8, max(2, workers))
@@ -1645,9 +1795,11 @@ class App(ctk.CTk, _DND_MIXIN):
                             copied += 1
                             copied_bytes += rec["out_bytes"]
                             out_bytes += rec["out_bytes"]
+                            record_file_result("copy", rec["src"], rec["dst"])
                         elif not self.cancel_event.is_set():
                             err += 1
                             errors.append({"src": rec["src"], "err": rec["err"]})
+                            file_results.pop(norm_key(rec["src"]), None)
                         done += 1
                         flush_progress()
                         now = time.time()
@@ -1721,7 +1873,10 @@ class App(ctk.CTk, _DND_MIXIN):
                             ok_src_bytes += rec["src_bytes"]
                             ok_out_bytes += rec["out_bytes"]
                             modes[rec["mode"]] = modes.get(rec["mode"], 0) + 1
+                            record_file_result("webp", rec["src"], rec["dst"], webp_path=rec["dst"],
+                                               orig_path=fallbacks.get(os.path.normcase(rec["dst"])))
                         elif st == "error":
+                            file_results.pop(norm_key(rec["src"]), None)
                             if not cancelled:
                                 err += 1
                                 errors.append({"src": rec["src"], "err": rec["err"]})
@@ -1735,12 +1890,15 @@ class App(ctk.CTk, _DND_MIXIN):
                                     skip_bytes += rec["src_bytes"]
                                     out_bytes += crec["out_bytes"]
                                     modes["orig-copy"] = modes.get("orig-copy", 0) + 1
+                                    record_file_result("orig", rec["src"], orig_dst, webp_path=rec["dst"], orig_path=orig_dst)
                                 elif not cancelled:
                                     err += 1
                                     errors.append({"src": rec["src"], "err": "原图复制失败: " + str(crec.get("err", ""))[:120]})
+                                    file_results.pop(norm_key(rec["src"]), None)
                             else:
                                 skip_larger += 1
                                 skip_bytes += rec["src_bytes"]
+                                file_results.pop(norm_key(rec["src"]), None)
                         done += 1
                         flush_progress()
                         now = time.time()
@@ -1811,7 +1969,7 @@ class App(ctk.CTk, _DND_MIXIN):
                     break
                 # P0-2：记录可验证的结果；只有 archive-ok / archive-unchanged 允许下次续传跳过
                 try:
-                    old_rec = archive_results.get(norm_key(dst_f))
+                    old_rec = failed_archive_fallbacks.get(norm_key(src_f))
                     out_path = rec.get("dst") or dst_f
                     ss = os.stat(src_f)
                     try:
@@ -1831,6 +1989,7 @@ class App(ctk.CTk, _DND_MIXIN):
                                 pass
                     archive_results[norm_key(dst_f)] = {
                         "schema": archives.ARCHIVE_STATE_VERSION, "status": st,
+                        "app_version": APP_VERSION, "signature": dict(layout_sig),
                         "src": src_f, "dst": out_path, "src_size": ss.st_size, "src_mtime_ns": ss.st_mtime_ns,
                         "dst_size": dst_size, "dst_mtime_ns": dst_mtime_ns,
                         "output_ext": rec.get("output_ext", ""), "mode": rec.get("mode", ""),

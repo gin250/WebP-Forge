@@ -674,12 +674,12 @@ class TaskPlannerTests(unittest.TestCase):
         os.makedirs(os.path.join(self.src, "emptydir"))
         self.dest = os.path.join(self.tmp, "out")
 
-    def _plan(self, recursive=True, preserve=True, archives=False, sources=None, dest=None):
+    def _plan(self, recursive=True, preserve=True, archives=False, sources=None, dest=None, verified_files=None, verified_archives=None):
         app = object.__new__(self.gui.App)
         app.sources = sources if sources is not None else [
             {"path": self.src, "kind": "folder", "n_files": 5, "copy_files": 3, "archive_files": 2, "bytes": 1}]
         args = SimpleNamespace(include_subfolders=recursive, preserve_structure=preserve, process_archives=archives)
-        return self.gui.App.build_tasks(app, args, dest if dest is not None else self.dest)
+        return self.gui.App.build_tasks(app, args, dest if dest is not None else self.dest, verified_files, verified_archives)
 
     @staticmethod
     def _rel(paths, base):
@@ -768,6 +768,62 @@ class TaskPlannerTests(unittest.TestCase):
         self.assertEqual(len(tasks), 1)
         self.assertEqual(len(copies), 2)
 
+    def test_existing_disk_outputs_are_never_reused_for_new_tasks(self):
+        # 缺陷 1：目标磁盘已有同名 WebP / 普通文件 / 回退原图 / 归档时，新任务必须自动改名
+        save_photo(os.path.join(self.src, "fallback.png"), "PNG", size=(800, 600), seed=31)
+        out_base = os.path.join(self.dest, "Photos")
+        os.makedirs(out_base, exist_ok=True)
+        sentinels = {}
+        for name in ("top.webp", "top (2).webp", "top.txt", "pack.zip", "fallback.png", "fallback.webp"):
+            p = os.path.join(out_base, name)
+            data = ("EXISTING:" + name).encode("utf-8")
+            with open(p, "wb") as f:
+                f.write(data)
+            sentinels[p] = data
+        copies, tasks, fallbacks, arcs = self._plan(recursive=False, preserve=True, archives=False)
+        # 已存在 top.webp 与 top (2).webp → top.jpg 的新 WebP 必须是 top (3).webp
+        top_task = next(t for t in tasks if t[1].endswith("top.jpg"))
+        self.assertEqual(os.path.basename(top_task[2]), "top (3).webp")
+        self.assertEqual(os.path.basename(fallbacks[os.path.normcase(top_task[2])]), "top.jpg")
+        # fallback.png：原图回退名 fallback.png 已被占用 → fallback (2).png；WebP 名 fallback.webp 被占 → fallback (2).webp
+        fb_task = next(t for t in tasks if t[1].endswith("fallback.png"))
+        self.assertEqual(os.path.basename(fb_task[2]), "fallback (2).webp")
+        self.assertEqual(os.path.basename(fallbacks[os.path.normcase(fb_task[2])]), "fallback (2).png")
+        # 普通文件与归档同样避让
+        self.assertEqual(os.path.basename(next(c[2] for c in copies if c[1].endswith("top.txt"))), "top (2).txt")
+        self.assertEqual(os.path.basename(next(c[2] for c in copies if c[1].endswith("pack.zip"))), "pack (2).zip")
+        for p, data in sentinels.items():
+            with open(p, "rb") as f:
+                self.assertEqual(f.read(), data, "planner must not overwrite existing " + p)
+        # 归档模式下，已有同名归档也改名
+        _c, _t, _f, arcs = self._plan(recursive=False, preserve=True, archives=True)
+        self.assertEqual(os.path.basename(next(a[2] for a in arcs if a[1].endswith("pack.zip"))), "pack (2).zip")
+        for p, data in sentinels.items():
+            with open(p, "rb") as f:
+                self.assertEqual(f.read(), data)
+
+    def test_verified_owned_outputs_can_be_reused_without_renaming(self):
+        out_base = os.path.join(self.dest, "Photos")
+        os.makedirs(out_base, exist_ok=True)
+        src_abs = os.path.join(self.src, "top.jpg")
+        webp_path = os.path.join(out_base, "top.webp")
+        orig_path = os.path.join(out_base, "top.jpg")
+        with open(webp_path, "wb") as f:
+            f.write(b"owned valid output placeholder")
+        norm = self.gui.norm_key
+        verified = {
+            norm(src_abs): {"kind": "webp", "src": src_abs, "out_path": webp_path, "webp_path": webp_path, "orig_path": orig_path},
+        }
+        copies, tasks, fallbacks, arcs = self._plan(recursive=False, preserve=True, verified_files=verified)
+        task = next(t for t in tasks if norm(t[1]) == norm(src_abs))
+        self.assertEqual(task[2], webp_path, "verified owned path must be reused, not numbered")
+        self.assertEqual(fallbacks[os.path.normcase(webp_path)], orig_path)
+        # 非自有（名称相同但 record 属于别的源）不能复用该路径
+        other_key = norm(os.path.join(self.src, "other.jpg"))
+        copies, tasks, fallbacks, arcs = self._plan(recursive=False, preserve=True, verified_files={other_key: verified[norm(src_abs)]})
+        task = next(t for t in tasks if norm(t[1]) == norm(src_abs))
+        self.assertEqual(os.path.basename(task[2]), "top (2).webp")
+
     def test_rar_sources_are_treated_as_archives_and_output_zip_paths(self):
         rar_root = os.path.join(self.tmp, "RarSet")
         for rel in ("pack.rar", "pack.zip", "sub/inner.RAR"):
@@ -848,6 +904,128 @@ class DragDropFileClassificationTests(unittest.TestCase):
         self.assertEqual(self.gui.App._scan_folder(tmp, True, True), (2, 8, 1, 4, 1, 4))
         self.assertEqual(self.gui.App._scan_folder(tmp, False, True), (1, 4, 1, 4, 0, 0))
         self.assertEqual(self.gui.App._scan_folder(tmp, True, False), (2, 8, 2, 8, 0, 0))
+
+
+class ResumeValidationTests(unittest.TestCase):
+    """缺陷 2：续传必须验证源/输出内容摘要、大小/mtime、参数和程序版本；旧 WebP 不得误跳过。"""
+
+    @classmethod
+    def setUpClass(cls):
+        import webp_gui
+        cls.gui = webp_gui
+
+    def setUp(self):
+        self.tmp = make_temp_dir("wpf_resume_")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.args = make_args(cwebp=CWEBP, gif2webp=GIF2WEBP, overwrite=False)
+        self.src = os.path.join(self.tmp, "a.jpg")
+        with open(self.src, "wb") as f:
+            f.write(b"source-image-content-v1" * 100)
+        self.out = os.path.join(self.tmp, "a.webp")
+        buf = io.BytesIO()
+        Image.new("RGB", (8, 8), (30, 120, 210)).save(buf, "WEBP")
+        with open(self.out, "wb") as f:
+            f.write(buf.getvalue())
+
+    def _record(self, kind="webp", src=None, out=None, args=None, **extra):
+        g = self.gui
+        src, out, args = src or self.src, out or self.out, args or self.args
+        ss, so = os.stat(src), os.stat(out)
+        sig = g.conversion_signature(args) if kind in ("webp", "orig") else g.copy_signature(args)
+        rec = {"schema": g.FILE_STATE_VERSION, "kind": kind, "src": src, "out_path": out,
+               "src_size": ss.st_size, "src_mtime_ns": ss.st_mtime_ns, "src_sha256": g.file_sha256(src),
+               "out_size": so.st_size, "out_mtime_ns": so.st_mtime_ns, "out_sha256": g.file_sha256(out),
+               "signature": sig, "app_version": g.APP_VERSION}
+        rec.update(extra)
+        return rec
+
+    def _check(self, rec, args=None):
+        key = self.gui.norm_key(rec["src"])
+        return self.gui.validate_file_records({key: rec}, args or self.args)
+
+    def test_valid_webp_record_is_accepted(self):
+        rec = self._record("webp", orig_path=os.path.join(self.tmp, "a.jpg"), webp_path=self.out)
+        self.assertIn(self.gui.norm_key(self.src), self._check(rec))
+
+    def test_valid_records_for_original_fallback_and_plain_copy(self):
+        orig_out = os.path.join(self.tmp, "a (2).jpg")
+        shutil.copy2(self.src, orig_out)
+        rec_orig = self._record("orig", out=orig_out, webp_path=self.out, orig_path=orig_out)
+        self.assertIn(self.gui.norm_key(self.src), self._check(rec_orig))
+        copy_src = os.path.join(self.tmp, "note.bin")
+        copy_out = os.path.join(self.tmp, "note (2).bin")
+        with open(copy_src, "wb") as f:
+            f.write(b"verbatim data" * 77)
+        shutil.copy2(copy_src, copy_out)
+        rec_copy = self._record("copy", src=copy_src, out=copy_out)
+        self.assertIn(self.gui.norm_key(copy_src), self._check(rec_copy))
+
+    def test_different_valid_webp_or_changed_timestamps_are_rejected(self):
+        rec = self._record("webp", webp_path=self.out, orig_path=os.path.join(self.tmp, "a.jpg"))
+        # 用另一张有效 WebP 替换，即使 mtime 更新也必须拒绝
+        buf = io.BytesIO()
+        Image.new("RGB", (16, 16), (250, 10, 20)).save(buf, "WEBP", lossless=True)
+        with open(self.out, "wb") as f:
+            f.write(buf.getvalue())
+        os.utime(self.out, ns=(os.stat(self.out).st_atime_ns, time.time_ns() + 5_000_000_000))
+        self.assertEqual(self._check(rec), {})
+        # 相同大小但 mtime_ns 不同也必须拒绝（重新生成记录后只改时间）
+        rec2 = self._record("webp", webp_path=self.out, orig_path=os.path.join(self.tmp, "a.jpg"))
+        st = os.stat(self.out)
+        new_ns = st.st_mtime_ns + 1_000_000  # 大于 NTFS 的 100ns 时间片，确保实际写回的时间确实变化
+        os.utime(self.out, ns=(st.st_atime_ns, new_ns))
+        self.assertNotEqual(os.stat(self.out).st_mtime_ns, rec2["out_mtime_ns"])
+        self.assertEqual(self._check(rec2), {})
+
+    def test_changed_source_content_is_rejected_even_if_output_is_newer(self):
+        rec = self._record("webp", webp_path=self.out, orig_path=os.path.join(self.tmp, "a.jpg"))
+        old_out_ns = os.stat(self.out).st_mtime_ns
+        with open(self.src, "wb") as f:
+            f.write(b"DIFFERENT source bytes after edit" * 100)
+        os.utime(self.src, ns=(old_out_ns - 10_000_000_000, old_out_ns - 10_000_000_000))  # 源更旧，旧 WebP 仍更新
+        self.assertGreater(os.stat(self.out).st_mtime_ns, os.stat(self.src).st_mtime_ns)
+        self.assertEqual(self._check(rec), {})
+        # 即使伪造源 mtime/size 与原记录一致，只要内容 SHA-256 不同也必须拒绝
+        rec2 = self._record("webp", webp_path=self.out, orig_path=os.path.join(self.tmp, "a.jpg"))
+        rec2["src_size"] = os.stat(self.src).st_size
+        rec2["src_mtime_ns"] = os.stat(self.src).st_mtime_ns
+        # 保留 rec2 原记录里的旧摘要，但源内容长度变了 → 上面重建记录时已取新摘要；手工恢复旧摘要场景：
+        rec3 = dict(rec2)
+        rec3["src_sha256"] = "0" * 64
+        self.assertEqual(self._check(rec3), {})
+
+    def test_output_size_mismatch_quality_change_and_app_version_change_rejected(self):
+        rec = self._record("webp", webp_path=self.out, orig_path=os.path.join(self.tmp, "a.jpg"))
+        rec_bad_size = dict(rec)
+        rec_bad_size["out_size"] = rec["out_size"] + 1
+        self.assertEqual(self._check(rec_bad_size), {})
+        rec_bad_out_hash = dict(rec)
+        rec_bad_out_hash["out_sha256"] = "f" * 64
+        self.assertEqual(self._check(rec_bad_out_hash), {})
+        # 转换质量参数变化 → 签名不匹配
+        changed = make_args(cwebp=CWEBP, gif2webp=GIF2WEBP, overwrite=False, jpg_quality=90)
+        self.assertEqual(self._check(rec, args=changed), {})
+        # 压缩参数相同但程序版本变化 → 也必须重新处理
+        old_ver = self.gui.APP_VERSION
+        try:
+            self.gui.APP_VERSION = old_ver + ".1"
+            self.assertEqual(self._check(rec), {})
+        finally:
+            self.gui.APP_VERSION = old_ver
+        # 恢复后仍有效，确认上面的拒绝确实由版本变化引起
+        self.assertIn(self.gui.norm_key(self.src), self._check(rec))
+
+    def test_copy_record_rejects_replaced_or_nonidentical_output(self):
+        copy_src = os.path.join(self.tmp, "note.bin")
+        copy_out = os.path.join(self.tmp, "note (2).bin")
+        with open(copy_src, "wb") as f:
+            f.write(b"original bytes" * 50)
+        shutil.copy2(copy_src, copy_out)
+        rec = self._record("copy", src=copy_src, out=copy_out)
+        self.assertIn(self.gui.norm_key(copy_src), self._check(rec))
+        with open(copy_out, "wb") as f:
+            f.write(b"tampered bytes" * 50)  # 同长度、可能同 mtime 精度，但摘要不同
+        self.assertEqual(self._check(rec), {})
 
 
 class TotalProgressUiTests(unittest.TestCase):

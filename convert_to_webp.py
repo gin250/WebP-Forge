@@ -298,7 +298,13 @@ def _finalize(rec, src, dst, src_size, chosen_tmp, chosen_size, mode, tmps, a):
         rec["mode"] = mode
         return rec
     try:
-        os.replace(chosen_tmp, dst)
+        if getattr(a, "overwrite", False):
+            os.replace(chosen_tmp, dst)
+        else:
+            # 非覆盖模式：绝不替换既有输出（Windows 上 os.rename 目标存在会失败）
+            if os.path.lexists(dst):
+                raise FileExistsError(f"destination already exists: {dst}")
+            os.rename(chosen_tmp, dst)
     except OSError as e:
         _cleanup(chosen_tmp, *others)
         rec["status"] = "error"

@@ -30,7 +30,7 @@ import zipfile
 import convert_to_webp as core
 
 ARCHIVE_EXTS = {".zip", ".7z", ".rar"}
-ARCHIVE_STATE_VERSION = 1   # 写入会话的压缩包任务结果格式版本；缺记录/旧格式一律重跑，不误判为已完成
+ARCHIVE_STATE_VERSION = 2   # v2: 记录程序版本、压缩参数/布局签名、源与输出完整指纹；缺记录/旧格式重跑
 ZIP_COMPRESSLEVEL = 6
 SEVENZIP_LEVEL = 7
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) | 0x4000  # 不弹窗 + 低于正常优先级
@@ -565,21 +565,49 @@ def _unique_rel(rel, used):
 
 
 def _copy_original(src, dst):
-    """把原压缩包原子地复制到输出路径（不会改动源文件）。"""
+    """把原压缩包原子地复制到一个尚不存在的输出路径（绝不覆盖已有文件/目录），返回 (实际路径, 字节数)。"""
     if os.path.normcase(os.path.abspath(src)) == os.path.normcase(os.path.abspath(dst)):
-        return os.path.getsize(src)
+        return dst, os.path.getsize(src)
     os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
-    tmp = dst + f".part.{os.getpid()}.{threading.get_ident()}"
-    try:
-        shutil.copy2(src, tmp)
-        os.replace(tmp, dst)
-    finally:
+    stem, ext = os.path.splitext(dst)
+    k = 1
+    while True:
+        actual = dst if k == 1 else f"{stem} ({k}){ext}"
+        k += 1
+        if os.path.lexists(actual):
+            continue
+        tmp = actual + f".part.{os.getpid()}.{threading.get_ident()}"
         try:
-            if os.path.exists(tmp):
-                os.remove(tmp)
-        except OSError:
-            pass
-    return os.path.getsize(dst)
+            _remove_path_file(tmp)
+            shutil.copy2(src, tmp)
+            # Windows 上 os.rename 目标已存在时会原子失败，不会覆盖
+            os.rename(tmp, actual)
+            return actual, os.path.getsize(actual)
+        except FileExistsError:
+            _remove_path_file(tmp)
+            continue
+        finally:
+            _remove_path_file(tmp)
+
+
+def _publish_new_file(tmp, dst):
+    """把新打包的临时文件原子发布到不存在的名字；若目标已被别的进程创建则追加 (2)、(3)…。"""
+    stem, ext = os.path.splitext(dst)
+    k = 1
+    while True:
+        actual = dst if k == 1 else f"{stem} ({k}){ext}"
+        k += 1
+        if os.path.lexists(actual):
+            continue
+        try:
+            os.rename(tmp, actual)
+            return actual
+        except FileExistsError:
+            continue
+        except OSError as e:
+            if os.path.lexists(actual):
+                continue
+            raise ArchiveError(f"写入输出压缩包失败：{e}") from e
 
 
 def _make_work_root():
@@ -777,7 +805,7 @@ def process_archive(idx, src, dst, args, sevenzip=None, cancel_event=None, progr
         if ok_n == 0 and ext != ".rar":
             rec["status"] = "archive-unchanged"
             rec["mode"] = "archive(kept: no smaller images)"
-            rec["out_bytes"] = _copy_original(src, dst)
+            rec["dst"], rec["out_bytes"] = _copy_original(src, dst)
             return rec
 
         # ---------- 重新打包到临时文件（与最终输出版本同一磁盘，便于原子替换） ----------
@@ -798,13 +826,13 @@ def process_archive(idx, src, dst, args, sevenzip=None, cancel_event=None, progr
                 # RAR→ZIP：只接受有效 ZIP；大小不做“必须更小”限制
                 if same_path:
                     raise ArchiveError("RAR→ZIP 输出路径不能与源压缩包相同")
-                os.replace(tmp_out, dst)
+                rec["dst"] = _publish_new_file(tmp_out, dst)
                 rec["status"] = "archive-ok"
                 rec["out_bytes"] = new_size
                 rec["mode"] = "rar-to-zip" + (f"(imgs:{ok_n}/{total_img})" if ok_n != total_img else "")
                 rec["rebuilt"] = True
             elif new_size < rec["src_bytes"] and not same_path:
-                os.replace(tmp_out, dst)
+                rec["dst"] = _publish_new_file(tmp_out, dst)
                 rec["status"] = "archive-ok"
                 rec["out_bytes"] = new_size
                 rec["mode"] = f"archive-{out_ext[1:]}-repacked"
@@ -814,7 +842,7 @@ def process_archive(idx, src, dst, args, sevenzip=None, cancel_event=None, progr
                 _remove_path_file(tmp_out)
                 rec["status"] = "archive-unchanged"
                 rec["mode"] = "archive(kept: no archive savings)"
-                rec["out_bytes"] = _copy_original(src, dst)
+                rec["dst"], rec["out_bytes"] = _copy_original(src, dst)
         finally:
             _remove_path_file(tmp_out)
         return rec
@@ -832,8 +860,7 @@ def process_archive(idx, src, dst, args, sevenzip=None, cancel_event=None, progr
         if rec["src_bytes"]:
             try:
                 fallback = _fallback_copy_path(src, dst, ext)
-                rec["out_bytes"] = _copy_original(src, fallback)
-                rec["dst"] = fallback
+                rec["dst"], rec["out_bytes"] = _copy_original(src, fallback)
                 rec["mode"] = "archive(original copy)"
             except OSError as ce:
                 rec["out_bytes"] = 0
@@ -845,8 +872,7 @@ def process_archive(idx, src, dst, args, sevenzip=None, cancel_event=None, progr
         if rec["src_bytes"] and not rec["out_bytes"]:
             try:
                 fallback = _fallback_copy_path(src, dst, ext)
-                rec["out_bytes"] = _copy_original(src, fallback)
-                rec["dst"] = fallback
+                rec["dst"], rec["out_bytes"] = _copy_original(src, fallback)
                 rec["mode"] = "archive(original copy)"
             except OSError:
                 pass
